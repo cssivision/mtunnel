@@ -449,10 +449,12 @@ dependencies = [
  "getopts",
  "h2",
  "http",
+ "libc",
  "log",
  "pin-project-lite",
  "rustls-pemfile",
  "serde",
+ "socket2",
  "tokio-util",
  "toml",
 ]

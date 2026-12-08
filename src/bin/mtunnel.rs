@@ -2,8 +2,7 @@ use std::future::pending;
 use std::io;
 
 use mtunnel::args::parse_args;
-use mtunnel::client;
-use mtunnel::server;
+use mtunnel::connection::{client, server};
 
 fn main() -> io::Result<()> {
     env_logger::init();

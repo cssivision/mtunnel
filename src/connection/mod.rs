@@ -1,7 +1,7 @@
 use std::future::{poll_fn, Future};
 use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
+use std::pin::{pin, Pin};
 use std::sync::Arc;
 use std::task::{ready, Poll};
 use std::time::Duration;
@@ -11,18 +11,27 @@ use awak::time::{delay_for, timeout};
 use bytes::Bytes;
 use futures_channel::{mpsc, oneshot};
 use futures_rustls::{client::TlsStream, rustls, rustls::pki_types::ServerName, TlsConnector};
+use futures_util::future::{select, Either};
 use futures_util::sink::SinkExt;
 use futures_util::stream::Stream;
-use h2::client::{self, SendRequest};
+use h2::client::{self as h2_client, SendRequest};
 use http::Request;
 use tokio_util::compat::*;
+
+pub mod client;
+pub mod server;
+pub(crate) mod stream;
+mod tls;
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const DELAY_MS: &[u64] = &[50, 75, 100, 250, 500, 750, 1000];
 const DEFAULT_CONN_WINDOW: u32 = 1024 * 1024 * 16; // 16mb
 const DEFAULT_STREAM_WINDOW: u32 = 1024 * 1024 * 2; // 2mb
 
-type ClientTx = oneshot::Sender<(client::ResponseFuture, h2::SendStream<Bytes>)>;
+type ClientTx = (
+    Request<()>,
+    oneshot::Sender<(h2_client::ResponseFuture, h2::SendStream<Bytes>)>,
+);
 
 #[derive(Clone)]
 pub struct Connection(Arc<Inner>);
@@ -61,7 +70,7 @@ impl Connection {
     async fn recv_send_loop(
         &mut self,
         mut h2: SendRequest<Bytes>,
-        mut conn: client::Connection<Compat<TlsStream<TcpStream>>, Bytes>,
+        mut conn: h2_client::Connection<Compat<TlsStream<TcpStream>>, Bytes>,
         mut rx: &mut mpsc::Receiver<ClientTx>,
     ) {
         poll_fn(|cx| {
@@ -78,15 +87,20 @@ impl Connection {
 
                 match ready!(Pin::new(&mut rx).poll_next(cx)) {
                     None => unreachable!(),
-                    Some(req_tx) => {
+                    Some((request, req_tx)) => {
+                        if req_tx.is_canceled() {
+                            continue;
+                        }
                         log::debug!("recv new stream request");
-                        match h2.send_request(Request::new(()), false) {
+                        match h2.send_request(request, false) {
                             Err(e) => {
                                 log::error!("send request error {:?}", e);
                                 return Poll::Ready(());
                             }
                             Ok(v) => {
-                                let _ = req_tx.send(v);
+                                if let Err((_, mut send)) = req_tx.send(v) {
+                                    send.send_reset(h2::Reason::CANCEL);
+                                }
                             }
                         }
                     }
@@ -97,29 +111,36 @@ impl Connection {
     }
 
     pub async fn new_stream(&mut self) -> io::Result<crate::Stream> {
+        let (send, response) = self.request(Request::new(())).await?;
+        Ok(crate::Stream::new(send, response.into_body()))
+    }
+
+    pub(crate) async fn request(
+        &self,
+        request: Request<()>,
+    ) -> io::Result<(h2::SendStream<Bytes>, http::Response<h2::RecvStream>)> {
         let (tx, rx) = oneshot::channel();
         self.0
             .tx
             .clone()
-            .send(tx)
+            .send((request, tx))
             .await
             .map_err(|e| io::Error::other(format!("new stream request err: {e}")))?;
         let (response, send_stream) = rx
             .await
             .map_err(|e| io::Error::other(format!("new stream response err: {e}")))?;
 
-        let recv_stream = response
+        let response = response
             .await
-            .map_err(|e| io::Error::other(format!("recv stream err: {e}")))?
-            .into_body();
-        Ok(crate::Stream::new(send_stream, recv_stream))
+            .map_err(|e| io::Error::other(format!("recv stream err: {e}")))?;
+        Ok((send_stream, response))
     }
 
     async fn connect(
         &self,
     ) -> (
         SendRequest<Bytes>,
-        client::Connection<Compat<TlsStream<TcpStream>>, Bytes>,
+        h2_client::Connection<Compat<TlsStream<TcpStream>>, Bytes>,
     ) {
         let mut sleeps = 0;
 
@@ -132,7 +153,7 @@ impl Connection {
                 let tls_stream = tls_connector
                     .connect(self.0.server_name.clone(), stream)
                     .await?;
-                client::Builder::new()
+                h2_client::Builder::new()
                     .initial_connection_window_size(DEFAULT_CONN_WINDOW)
                     .initial_window_size(DEFAULT_STREAM_WINDOW)
                     .handshake(tls_stream.compat())
@@ -152,5 +173,15 @@ impl Connection {
                 }
             }
         }
+    }
+}
+
+pub(crate) async fn until_either<A, B, T>(a: A, b: B) -> T
+where
+    A: Future<Output = T>,
+    B: Future<Output = T>,
+{
+    match select(pin!(a), pin!(b)).await {
+        Either::Left((result, _)) | Either::Right((result, _)) => result,
     }
 }

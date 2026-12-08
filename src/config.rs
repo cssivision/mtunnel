@@ -19,6 +19,10 @@ pub struct Client {
     pub ca_certificate: String,
     #[serde(default)]
     pub buffer_size: Option<usize>,
+    pub udp_local_addr: Option<SocketAddr>,
+    pub udp_streams: Option<usize>,
+    pub udp_idle_secs: Option<u64>,
+    pub udp_max_sessions: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -29,9 +33,31 @@ pub struct Server {
     pub server_key: String,
     #[serde(default)]
     pub buffer_size: Option<usize>,
+    pub udp_remote_addr: Option<String>,
+    pub udp_idle_secs: Option<u64>,
+    pub udp_max_sessions: Option<usize>,
 }
 
 impl Server {
+    pub(crate) fn udp_targets(&self) -> io::Result<Vec<SocketAddr>> {
+        self.udp_remote_addr
+            .as_deref()
+            .map(|addrs| {
+                addrs
+                    .split(',')
+                    .map(|addr| {
+                        addr.trim().parse().map_err(|e| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("invalid udp_remote_addr {addr:?}: {e}"),
+                            )
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_else(|| Ok(Vec::new()))
+    }
+
     pub fn remote_socket_addrs(&self) -> Vec<SocketAddr> {
         self.remote_addr
             .split(',')
