@@ -1,17 +1,12 @@
-use std::future::Future;
 use std::io;
-use std::sync::Arc;
-use std::task::Context;
 use std::time::Duration;
 
 use awak::net::{TcpListener, TcpStream};
 use bytes::{BufMut, Bytes, BytesMut};
-use futures_channel::mpsc;
-use futures_util::StreamExt;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 use super::{Batch, Reader};
-use crate::udp::{enqueue, pool_streams, Activity, Datagram, QueuedDatagram};
+use crate::udp::pool_streams;
 
 #[test]
 fn pool_streams_defaults_to_four_and_requires_a_positive_bounded_count() {
@@ -23,35 +18,6 @@ fn pool_streams_defaults_to_four_and_requires_a_positive_bounded_count() {
         let err = pool_streams(Some(streams)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
-}
-
-#[test]
-fn full_queue_keeps_packet_and_session_until_forwarded() {
-    awak::block_on(async {
-        let (mut tx, mut rx) = mpsc::channel(0);
-        let activity = Arc::<Activity>::default();
-        let packet = |id| QueuedDatagram {
-            packet: Datagram {
-                id,
-                payload: Bytes::from_static(b"payload"),
-            },
-            in_flight: activity.busy(),
-        };
-        enqueue(&mut tx, packet(0)).await.unwrap();
-        let mut next = std::pin::pin!(enqueue(&mut tx, packet(1)));
-        // A zero-size mpsc buffer has one reserved slot for its sender.
-        let mut cx = Context::from_waker(std::task::Waker::noop());
-        assert!(next.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(rx.next().await.unwrap().packet.id, 0);
-        assert!(!activity.is_idle(Duration::ZERO));
-        next.await.unwrap();
-        let queued = rx.next().await.unwrap();
-        assert_eq!(queued.packet.id, 1);
-        assert_eq!(&queued.packet.payload[..], b"payload");
-        assert!(!activity.is_idle(Duration::ZERO));
-        drop(queued);
-        assert!(activity.is_idle(Duration::ZERO));
-    });
 }
 
 fn check_records(chunks: Vec<Bytes>, expected: Vec<(u64, Bytes)>, error: Option<io::ErrorKind>) {

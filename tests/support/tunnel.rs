@@ -48,10 +48,10 @@ impl Drop for Certificates {
 
 /// UDP tunnel parameters passed to [`Tunnel::start`] for integration tests and benchmarks.
 pub struct UdpConfig {
+    pub mode: &'static str,
     pub target: SocketAddr,
     pub streams: Option<usize>,
     pub idle: u64,
-    pub limit: usize,
     pub enabled_on_server: bool,
 }
 
@@ -79,17 +79,14 @@ impl Tunnel {
         if let Some(udp) = udp {
             // Check that this TCP port can be used as a UDP port as well.
             std::net::UdpSocket::bind(addr)?;
-            client_udp = format!(
-                "udp_local_addr = \"{addr}\"\nudp_idle_secs = {}\nudp_max_sessions = {}",
-                udp.idle, udp.limit,
-            );
+            client_udp = format!("mode = \"{}\"\nudp_idle_secs = {}", udp.mode, udp.idle);
             if let Some(streams) = udp.streams {
                 client_udp.push_str(&format!("\nudp_streams = {streams}"));
             }
             if udp.enabled_on_server {
                 server_udp = format!(
-                    "udp_remote_addr = \"{}\"\nudp_idle_secs = {}\nudp_max_sessions = {}",
-                    udp.target, udp.idle, udp.limit,
+                    "udp_remote_addr = \"{}\"\nudp_idle_secs = {}",
+                    udp.target, udp.idle,
                 );
             }
         }

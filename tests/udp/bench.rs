@@ -363,16 +363,6 @@ fn main() -> io::Result<()> {
     {
         return Err(invalid("invalid UDP benchmark parameters"));
     }
-    let limit = settings.peers.iter().try_fold(
-        settings
-            .churn
-            .checked_add(8)
-            .ok_or_else(|| invalid("too many peers"))?,
-        |sum, &peers| {
-            sum.checked_add(peers)
-                .ok_or_else(|| invalid("too many peers"))
-        },
-    )?;
 
     let mut variants: Vec<_> = modes
         .into_iter()
@@ -397,10 +387,10 @@ fn main() -> io::Result<()> {
                         &certs,
                         "127.0.0.1:1".parse().unwrap(),
                         Some(UdpConfig {
+                            mode: "udp",
                             target: echo.addr,
                             streams: mode.streams,
                             idle: 60,
-                            limit,
                             enabled_on_server: true,
                         }),
                         mode.workers,

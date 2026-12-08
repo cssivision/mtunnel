@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{hash_map::Entry, HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -8,106 +8,48 @@ use std::sync::{
     Arc,
 };
 use std::task::{ready, Context, Poll};
+use std::time::{Duration, Instant};
 
 use awak::net::UdpSocket;
 use awak::time::{interval, Interval};
 use bytes::Bytes;
 use h2::server::SendResponse;
-use http::{HeaderValue, Response, StatusCode};
+use http::{HeaderValue, Response};
 
 use super::{
     frame::{poll_flush, Batch, Reader, BATCH_PACKETS},
-    h2_error, Activity, Datagram, InFlight, Limits, HEADER, MAX_PAYLOAD, MAX_POOL_STREAMS, POOLED,
-    RECV_SIZE,
+    h2_error, idle_timeout, sweep_interval, HEADER, MAX_PAYLOAD, POOLED, RECV_SIZE,
 };
 use crate::config;
 
-const READ_POOL_BATCH: usize = 32;
-const REPLY_READ_CAP: usize = 32;
-const LANE_BURST: u8 = 16;
-
-/// Shared server-side UDP proxy managing pooled HTTP/2 lanes and upstream sockets.
+/// Shared server-side UDP proxy managing pooled HTTP/2 streams and upstream sockets.
 #[derive(Clone)]
-pub(crate) struct Backend(Arc<Inner>);
+pub(crate) struct Server {
+    upstream: Arc<Upstream>,
+}
 
-/// Shared UDP backend configuration and atomic counters for active sessions and lanes.
-struct Inner {
+/// Shared upstream target selector and session idle policy.
+struct Upstream {
     targets: Vec<SocketAddr>,
-    limits: Limits,
-    sessions: AtomicUsize,
-    lanes: AtomicUsize,
+    idle: Duration,
     next: AtomicUsize,
 }
 
-/// Distinguishes between an upstream UDP socket slot and a pooled HTTP/2 lane slot.
-#[derive(Clone, Copy)]
-enum PermitKind {
-    Session,
-    Lane,
-}
-
-impl PermitKind {
-    fn counter(self, inner: &Inner) -> &AtomicUsize {
-        match self {
-            Self::Session => &inner.sessions,
-            Self::Lane => &inner.lanes,
-        }
-    }
-}
-
-/// RAII capacity guard that releases a server session or lane slot when dropped.
-struct Permit {
-    inner: Arc<Inner>,
-    kind: PermitKind,
-}
-
-impl Permit {
-    fn take(inner: &Arc<Inner>, kind: PermitKind, limit: usize) -> Option<Self> {
-        let counter = kind.counter(inner);
-        let mut used = counter.load(Ordering::Relaxed);
-        while used < limit {
-            match counter.compare_exchange_weak(
-                used,
-                used + 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    return Some(Self {
-                        inner: Arc::clone(inner),
-                        kind,
-                    });
-                }
-                Err(actual) => used = actual,
-            }
-        }
-        None
-    }
-}
-
-impl Drop for Permit {
-    fn drop(&mut self) {
-        self.kind
-            .counter(&self.inner)
-            .fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-impl Backend {
+impl Server {
     pub(crate) fn from_config(cfg: &config::Server) -> io::Result<Option<Self>> {
         let targets = cfg.udp_targets()?;
         if targets.is_empty() {
             return Ok(None);
         }
 
-        let limits = Limits::new(cfg.udp_idle_secs, cfg.udp_max_sessions)?;
-        Ok(Some(Self(Arc::new(Inner {
-            targets,
-            limits,
-            sessions: AtomicUsize::new(0),
-            lanes: AtomicUsize::new(0),
-            next: AtomicUsize::new(0),
-        }))))
+        let idle = idle_timeout(cfg.udp_idle_secs)?;
+        Ok(Some(Self {
+            upstream: Arc::new(Upstream {
+                targets,
+                idle,
+                next: AtomicUsize::new(0),
+            }),
+        }))
     }
 
     pub(crate) fn accept(
@@ -115,280 +57,292 @@ impl Backend {
         recv: h2::RecvStream,
         mut respond: SendResponse<Bytes>,
     ) -> io::Result<()> {
-        // Bound idle pooled streams as well as sockets.
-        let Some(permit) = Permit::take(
-            &self.0,
-            PermitKind::Lane,
-            self.0.limits.sessions.saturating_add(MAX_POOL_STREAMS),
-        ) else {
-            respond
-                .send_response(
-                    Response::builder()
-                        .status(StatusCode::SERVICE_UNAVAILABLE)
-                        .body(())
-                        .unwrap(),
-                    true,
-                )
-                .map_err(h2_error)?;
-            return Ok(());
-        };
-
         let mut response = Response::new(());
         response
             .headers_mut()
             .insert(HEADER, HeaderValue::from_static(POOLED));
         let send = respond.send_response(response, false).map_err(h2_error)?;
 
-        let backend = self.clone();
+        let upstream = Arc::clone(&self.upstream);
         awak::spawn(async move {
-            let _permit = permit;
-            let mut lane = Lane::new(backend, recv, send);
-            if let Err(e) = (&mut lane).await {
-                log::debug!("UDP server lane ended: {e}");
+            let mut relay = Relay::new(upstream, recv, send);
+            if let Err(e) = (&mut relay).await {
+                log::debug!("UDP server stream ended: {e}");
             }
-            lane.send.send_reset(h2::Reason::CANCEL);
+            relay.outbound.send.send_reset(h2::Reason::CANCEL);
         })
         .detach();
         Ok(())
     }
+}
 
-    fn open_socket(&self) -> io::Result<Option<(Permit, UdpSocket)>> {
-        let Some(permit) = Permit::take(&self.0, PermitKind::Session, self.0.limits.sessions)
-        else {
-            return Ok(None);
-        };
-
-        let idx = self.0.next.fetch_add(1, Ordering::Relaxed) % self.0.targets.len();
-        let socket = connected_socket(self.0.targets[idx])?;
-        Ok(Some((permit, socket)))
+impl Upstream {
+    fn open_socket(&self) -> io::Result<UdpSocket> {
+        let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.targets.len();
+        connected_socket(self.targets[idx])
     }
 }
 
-/// Connected upstream UDP socket with activity tracking and its capacity [`Permit`].
+/// Connected upstream UDP socket with activity tracking.
 struct Session {
     socket: UdpSocket,
-    activity: Arc<Activity>,
-    _permit: Permit,
+    last_active: Instant,
 }
 
 impl Session {
-    fn active(&self, limits: Limits) -> bool {
-        !self.activity.is_idle(limits.idle)
+    fn touch(&mut self, now: Instant) {
+        self.last_active = now;
+    }
+
+    fn active(&self, now: Instant, idle: Duration) -> bool {
+        now.saturating_duration_since(self.last_active) < idle
+    }
+
+    /// Drains ready upstream replies into `batch` until the socket stalls, the batch fills, or the socket fails.
+    fn poll_replies(
+        &mut self,
+        id: u64,
+        buf: &mut [u8],
+        batch: &mut Batch,
+        batched: &mut usize,
+        now: Instant,
+        cx: &mut Context<'_>,
+    ) -> bool {
+        while batch.can_append() && *batched < BATCH_PACKETS {
+            match self.socket.poll_recv(cx, buf) {
+                Poll::Pending => return false,
+                Poll::Ready(Ok(n)) if n <= MAX_PAYLOAD => {
+                    batch.push(id, &buf[..n]);
+                    self.last_active = now;
+                    *batched += 1;
+                }
+                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => {}
+                Poll::Ready(Err(e)) => {
+                    log::debug!("UDP upstream session ended: {e}");
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
-/// Single `Future` driving concurrent inbound forwarding, outbound reply polling, and idle sweeps.
-struct Lane {
-    backend: Backend,
-    reader: Reader,
-    send: h2::SendStream<Bytes>,
+/// Per-stream upstream UDP session table with round-robin reply scheduling and idle eviction.
+struct SessionTable {
+    upstream: Arc<Upstream>,
     sessions: HashMap<u64, Session>,
-    poll_order: VecDeque<u64>,
-    ticks: Interval,
+    order: VecDeque<u64>,
     buf: Vec<u8>,
-    batch: Batch,
-    flushing: Option<Bytes>,
-    active: Vec<InFlight>,
-    pending_send: Option<(u64, Bytes, InFlight)>,
-    burst: u8,
 }
 
-impl Lane {
-    fn new(backend: Backend, recv: h2::RecvStream, send: h2::SendStream<Bytes>) -> Self {
-        let ticks = interval(backend.0.limits.sweep());
+impl SessionTable {
+    fn new(upstream: Arc<Upstream>) -> Self {
         Self {
-            backend,
-            reader: Reader::new(recv),
-            send,
+            upstream,
             sessions: HashMap::new(),
-            poll_order: VecDeque::new(),
-            ticks,
+            order: VecDeque::new(),
             buf: vec![0; RECV_SIZE],
-            batch: Batch::default(),
-            flushing: None,
-            active: Vec::with_capacity(BATCH_PACKETS),
-            pending_send: None,
-            burst: 0,
         }
     }
 
-    fn poll_pending_send(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        let Some((id, payload, _)) = &self.pending_send else {
+    fn touch_or_open(&mut self, id: u64) -> bool {
+        let now = Instant::now();
+        match self.sessions.entry(id) {
+            Entry::Occupied(mut entry) => {
+                entry.get_mut().touch(now);
+                true
+            }
+            Entry::Vacant(entry) => match self.upstream.open_socket() {
+                Ok(socket) => {
+                    entry.insert(Session {
+                        socket,
+                        last_active: now,
+                    });
+                    self.order.push_back(id);
+                    true
+                }
+                Err(e) => {
+                    log::debug!("UDP upstream socket: {e}");
+                    false
+                }
+            },
+        }
+    }
+
+    fn poll_send(&mut self, id: u64, payload: &[u8], cx: &mut Context<'_>) -> Poll<()> {
+        let Some(session) = self.sessions.get_mut(&id) else {
             return Poll::Ready(());
         };
-        let id = *id;
-        if let Some(session) = self.sessions.get(&id) {
-            if let Err(e) = ready!(poll_send_upstream(&session.socket, payload, cx)) {
+        match ready!(poll_send_upstream(&session.socket, payload, cx)) {
+            Ok(()) => session.touch(Instant::now()),
+            Err(e) => {
                 log::debug!("UDP upstream send: {e}");
                 self.sessions.remove(&id);
             }
         }
-        self.pending_send = None;
         Poll::Ready(())
     }
 
-    fn forward_packet(&mut self, cx: &mut Context<'_>, packet: Datagram) -> Poll<()> {
-        let Datagram { id, payload } = packet;
+    fn poll_replies(&mut self, batch: &mut Batch, cx: &mut Context<'_>) -> bool {
+        let mut remaining = self.order.len();
+        let mut batched = 0;
+        let now = Instant::now();
 
-        match self.sessions.entry(id) {
-            std::collections::hash_map::Entry::Occupied(entry) => {
-                let in_flight = entry.get().activity.busy();
-                match poll_send_upstream(&entry.get().socket, &payload, cx) {
-                    Poll::Pending => {
-                        self.pending_send = Some((id, payload, in_flight));
-                        return Poll::Pending;
-                    }
-                    Poll::Ready(Ok(())) => {}
-                    Poll::Ready(Err(e)) => {
-                        log::debug!("UDP upstream send: {e}");
-                        entry.remove();
-                    }
-                }
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let (permit, socket) = match self.backend.open_socket() {
-                    Ok(Some(opened)) => opened,
-                    Ok(None) => return Poll::Ready(()),
-                    Err(e) => {
-                        log::debug!("UDP upstream socket: {e}");
-                        return Poll::Ready(());
-                    }
-                };
-                let activity = Arc::<Activity>::default();
-                let in_flight = activity.busy();
-                let send_res = poll_send_upstream(&socket, &payload, cx);
-                if let Poll::Ready(Err(e)) = send_res {
-                    log::debug!("UDP upstream send: {e}");
-                    return Poll::Ready(());
-                }
-
-                entry.insert(Session {
-                    socket,
-                    activity,
-                    _permit: permit,
-                });
-                self.poll_order.push_back(id);
-
-                if send_res.is_pending() {
-                    self.pending_send = Some((id, payload, in_flight));
-                    return Poll::Pending;
-                }
-            }
-        }
-
-        Poll::Ready(())
-    }
-
-    fn poll_inbound(&mut self, cx: &mut Context<'_>, more_work: &mut bool) -> Poll<io::Result<()>> {
-        ready!(self.poll_pending_send(cx));
-
-        for _ in 0..READ_POOL_BATCH {
-            let Some(packet) = ready!(self.reader.poll_next(cx))? else {
-                return Poll::Ready(Ok(()));
-            };
-            ready!(self.forward_packet(cx, packet));
-        }
-
-        *more_work = true;
-        Poll::Pending
-    }
-
-    fn poll_outbound(
-        &mut self,
-        cx: &mut Context<'_>,
-        more_work: &mut bool,
-    ) -> Poll<io::Result<()>> {
-        if let Some(ref mut chunk) = self.flushing {
-            ready!(poll_flush(chunk, &mut self.send, cx))?;
-            self.flushing = None;
-            self.active.clear();
-        }
-
-        let mut remaining = self.poll_order.len();
-        while remaining > 0 && self.batch.can_append() && self.active.len() < BATCH_PACKETS {
+        while remaining > 0 && batch.can_append() && batched < BATCH_PACKETS {
             remaining -= 1;
-            let Some(id) = self.poll_order.pop_front() else {
+            let Some(id) = self.order.pop_front() else {
                 break;
             };
-            let Some(session) = self.sessions.get(&id) else {
+            let Some(session) = self.sessions.get_mut(&id) else {
                 continue;
             };
 
-            let mut remove = false;
-            for _ in 0..REPLY_READ_CAP {
-                if !self.batch.can_append() || self.active.len() >= BATCH_PACKETS {
-                    break;
-                }
-                match session.socket.poll_recv(cx, &mut self.buf) {
-                    Poll::Pending => break,
-                    Poll::Ready(Ok(n)) if n <= MAX_PAYLOAD => {
-                        self.batch.push(id, &self.buf[..n]);
-                        self.active.push(session.activity.busy());
-                    }
-                    Poll::Ready(Ok(_)) => {}
-                    Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => {}
-                    Poll::Ready(Err(e)) => {
-                        log::debug!("UDP upstream session ended: {e}");
-                        remove = true;
-                        break;
-                    }
-                }
-            }
-
-            if remove {
+            if session.poll_replies(id, &mut self.buf, batch, &mut batched, now, cx) {
                 self.sessions.remove(&id);
             } else {
-                self.poll_order.push_back(id);
+                self.order.push_back(id);
             }
         }
 
-        let hit_batch_cap = !self.batch.can_append() || self.active.len() >= BATCH_PACKETS;
+        !batch.can_append() || batched >= BATCH_PACKETS
+    }
 
-        if !self.batch.is_empty() {
-            let mut chunk = self.batch.take();
-            if poll_flush(&mut chunk, &mut self.send, cx)?.is_pending() {
-                self.flushing = Some(chunk);
-                return Poll::Pending;
-            }
-            self.active.clear();
-        }
-
-        if hit_batch_cap {
-            *more_work = true;
-        }
-        Poll::Ready(Ok(()))
+    fn sweep_idle(&mut self) {
+        let now = Instant::now();
+        let idle = self.upstream.idle;
+        self.sessions.retain(|_, session| session.active(now, idle));
     }
 }
 
-impl Future for Lane {
+/// Decodes inbound HTTP/2 datagrams and forwards them to upstream UDP sockets.
+struct Inbound {
+    reader: Reader,
+    pending: Option<(u64, Bytes)>,
+}
+
+impl Inbound {
+    fn new(recv: h2::RecvStream) -> Self {
+        Self {
+            reader: Reader::new(recv),
+            pending: None,
+        }
+    }
+
+    fn poll_pending(&mut self, sessions: &mut SessionTable, cx: &mut Context<'_>) -> Poll<()> {
+        if let Some((id, payload)) = &self.pending {
+            ready!(sessions.poll_send(*id, payload, cx));
+            self.pending = None;
+        }
+        Poll::Ready(())
+    }
+
+    fn poll(
+        &mut self,
+        sessions: &mut SessionTable,
+        cx: &mut Context<'_>,
+        more: &mut bool,
+    ) -> Poll<io::Result<()>> {
+        ready!(self.poll_pending(sessions, cx));
+
+        for _ in 0..BATCH_PACKETS {
+            let Some(packet) = ready!(self.reader.poll_next(cx))? else {
+                return Poll::Ready(Ok(()));
+            };
+            if sessions.touch_or_open(packet.id) {
+                self.pending = Some((packet.id, packet.payload));
+                ready!(self.poll_pending(sessions, cx));
+            }
+        }
+
+        *more = true;
+        Poll::Pending
+    }
+}
+
+/// Coalesces upstream UDP replies into batched HTTP/2 `DATA` frames.
+struct Outbound {
+    send: h2::SendStream<Bytes>,
+    batch: Batch,
+    flushing: Option<Bytes>,
+}
+
+impl Outbound {
+    fn new(send: h2::SendStream<Bytes>) -> Self {
+        Self {
+            send,
+            batch: Batch::default(),
+            flushing: None,
+        }
+    }
+
+    fn poll(
+        &mut self,
+        sessions: &mut SessionTable,
+        cx: &mut Context<'_>,
+        more: &mut bool,
+    ) -> Poll<io::Result<()>> {
+        if let Some(chunk) = &mut self.flushing {
+            ready!(poll_flush(chunk, &mut self.send, cx))?;
+            self.flushing = None;
+        }
+
+        let hit_cap = sessions.poll_replies(&mut self.batch, cx);
+        if self.batch.is_empty() {
+            return Poll::Pending;
+        }
+
+        let chunk = self.flushing.insert(self.batch.take());
+        ready!(poll_flush(chunk, &mut self.send, cx))?;
+        self.flushing = None;
+
+        if hit_cap {
+            *more = true;
+        }
+        Poll::Pending
+    }
+}
+
+/// Single `Future` driving alternating [`Inbound`], [`Outbound`], and idle session sweeps.
+struct Relay {
+    sessions: SessionTable,
+    inbound: Inbound,
+    outbound: Outbound,
+    ticks: Interval,
+}
+
+impl Relay {
+    fn new(upstream: Arc<Upstream>, recv: h2::RecvStream, send: h2::SendStream<Bytes>) -> Self {
+        let ticks = interval(sweep_interval(upstream.idle));
+        Self {
+            sessions: SessionTable::new(upstream),
+            inbound: Inbound::new(recv),
+            outbound: Outbound::new(send),
+            ticks,
+        }
+    }
+}
+
+impl Future for Relay {
     type Output = io::Result<()>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = &mut *self;
         loop {
-            let mut more_work = false;
+            let mut more = false;
 
-            if let Poll::Ready(res) = self.poll_inbound(cx, &mut more_work) {
+            if let Poll::Ready(res) = this.inbound.poll(&mut this.sessions, cx, &mut more) {
                 return Poll::Ready(res);
             }
-
-            if let Poll::Ready(Err(e)) = self.poll_outbound(cx, &mut more_work) {
+            if let Poll::Ready(Err(e)) = this.outbound.poll(&mut this.sessions, cx, &mut more) {
                 return Poll::Ready(Err(e));
             }
 
-            let limits = self.backend.0.limits;
-            while self.ticks.poll_tick(cx).is_ready() {
-                self.sessions.retain(|_, session| session.active(limits));
-            }
-
-            if !more_work {
-                return Poll::Pending;
-            }
-
-            self.burst = self.burst.wrapping_add(1);
-            if self.burst >= LANE_BURST {
-                self.burst = 0;
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
+            if !more {
+                loop {
+                    ready!(this.ticks.poll_tick(cx));
+                    this.sessions.sweep_idle();
+                }
             }
         }
     }

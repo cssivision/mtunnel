@@ -24,7 +24,7 @@ pub async fn run(cfg: config::Server) -> io::Result<()> {
     let listener = TcpListener::bind(&cfg.local_addr).await?;
     let tls_acceptor = TlsAcceptor::from(Arc::new(config));
     let remote_addrs = cfg.remote_socket_addrs();
-    let udp = udp::Backend::from_config(&cfg)?;
+    let udp = udp::Server::from_config(&cfg)?;
     let buffer_size = tcp::copy_buffer_size(cfg.buffer_size);
 
     loop {
@@ -61,7 +61,7 @@ async fn proxy(
     stream: TlsStream<TcpStream>,
     addrs: Vec<SocketAddr>,
     buffer_size: usize,
-    udp_backend: Option<udp::Backend>,
+    udp_server: Option<udp::Server>,
 ) -> io::Result<()> {
     let mut h2 = timeout(
         HANDSHAKE_TIMEOUT,
@@ -81,9 +81,9 @@ async fn proxy(
 
         // Dispatch pooled UDP control streams by header; all other requests are TCP tunnels.
         if let Some(header) = request.headers().get(udp::HEADER) {
-            let result = match &udp_backend {
-                Some(backend) if header == udp::POOLED => {
-                    backend.accept(request.into_body(), respond)
+            let result = match &udp_server {
+                Some(server) if header == udp::POOLED => {
+                    server.accept(request.into_body(), respond)
                 }
                 _ => respond
                     .send_response(

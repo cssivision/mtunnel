@@ -49,14 +49,19 @@ fn udp_loopback() -> io::Result<()> {
 
     for streams in [None, Some(1), Some(4), Some(8)] {
         let tcp = TcpListener::bind(LOOPBACK)?;
-        let config = |enabled_on_server| UdpConfig {
+        let config = |mode, enabled_on_server| UdpConfig {
+            mode,
             target: echo.addr,
             streams,
             idle: 1,
-            limit: 2,
             enabled_on_server,
         };
-        let tunnel = Tunnel::start(&certs, tcp.local_addr()?, Some(config(true)), Some(4))?;
+        let tunnel = Tunnel::start(
+            &certs,
+            tcp.local_addr()?,
+            Some(config("both", true)),
+            Some(4),
+        )?;
 
         let a = socket::client(tunnel.addr)?;
         let b = socket::client(tunnel.addr)?;
@@ -90,9 +95,15 @@ fn udp_loopback() -> io::Result<()> {
             assert_eq!(&buf[..n], &b_payload);
         }
 
-        // Session limit is 2: a third peer is dropped until the active ones expire.
-        no_reply(&c, b"must-drop")?;
+        // Idle expiry evicts old sessions so subsequent traffic gets a fresh upstream port.
         thread::sleep(Duration::from_millis(2200));
+        a.send(b"what-port")?;
+        let mut a_new_port = [0; 2];
+        assert_eq!(recv(&a, &mut a_new_port)?, 2);
+        assert_ne!(
+            a_port, a_new_port,
+            "expired session reused old port with {streams:?}"
+        );
         socket::handshake(&c)?;
 
         // TCP forwarding must keep working alongside active UDP forwarding.
@@ -100,9 +111,27 @@ fn udp_loopback() -> io::Result<()> {
         drop(tunnel);
 
         // When UDP is disabled on the server, TCP continues to work and UDP is rejected.
-        let tunnel = Tunnel::start(&certs, tcp.local_addr()?, Some(config(false)), Some(4))?;
+        let tunnel = Tunnel::start(
+            &certs,
+            tcp.local_addr()?,
+            Some(config("both", false)),
+            Some(4),
+        )?;
         check_tcp(tunnel.addr, &tcp)?;
         no_reply(&socket::client(tunnel.addr)?, b"disabled")?;
+        drop(tunnel);
+
+        // In UDP-only mode, UDP works while no TCP listener is bound on local_addr.
+        let tunnel = Tunnel::start(
+            &certs,
+            tcp.local_addr()?,
+            Some(config("udp", true)),
+            Some(4),
+        )?;
+        let udp_only = socket::client(tunnel.addr)?;
+        socket::handshake(&udp_only)?;
+        let tcp_err = std::net::TcpStream::connect(tunnel.addr).unwrap_err();
+        assert_eq!(tcp_err.kind(), io::ErrorKind::ConnectionRefused);
     }
 
     Ok(())
