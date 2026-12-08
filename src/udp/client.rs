@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -9,22 +9,23 @@ use awak::{
     net::UdpSocket,
     time::{interval, timeout},
 };
-use bytes::Bytes;
+use bytes::BytesMut;
 use futures_channel::mpsc;
-use futures_util::stream::StreamExt;
 
 use super::{
-    enqueue,
     frame::{write_loop, Reader},
     poll_enqueue, pool_streams, Activity, Burst, Datagram, InFlight, Limits, QueuedDatagram,
-    CLIENT_REPLY_QUEUE, HEADER, MAX_PAYLOAD, POOLED, POOL_QUEUE, RECV_SIZE,
+    HEADER, MAX_PAYLOAD, POOLED, POOL_QUEUE, RECV_SIZE,
 };
 use crate::{
     config,
     connection::{until_either, Connection},
 };
 
-type Reply = (SocketAddr, Bytes, InFlight);
+type LaneFlows = Arc<Mutex<HashMap<u64, LaneFlow>>>;
+
+const RECV_BATCH: usize = 32;
+const RECV_ARENA_SIZE: usize = 64 * 1024;
 
 /// Bound client-side UDP listener and pooling parameters.
 pub(crate) struct Client {
@@ -48,29 +49,34 @@ impl Client {
     }
 }
 
+/// Per-lane reply lookup entry avoiding global [`State`] locking on outbound replies.
+struct LaneFlow {
+    peer: SocketAddr,
+    activity: Arc<Activity>,
+}
+
 /// Active client UDP session bound to a specific pooled HTTP/2 lane.
 struct Flow {
-    peer: SocketAddr,
+    id: u64,
     lane: u64,
     activity: Arc<Activity>,
 }
 
-/// Client-side routing table mapping local peer addresses and session IDs onto pooled lanes.
+/// Pooled HTTP/2 stream sender paired with its sharded reply table.
+struct Lane {
+    tx: mpsc::Sender<QueuedDatagram>,
+    flows: LaneFlows,
+}
+
+/// Client-side routing table mapping local peer addresses onto pooled lanes.
 struct State {
-    peers: HashMap<SocketAddr, u64>,
-    flows: HashMap<u64, Flow>,
-    lanes: HashMap<u64, mpsc::Sender<QueuedDatagram>>,
+    peers: HashMap<SocketAddr, Flow>,
+    lanes: HashMap<u64, Lane>,
     pool: Vec<Option<u64>>,
     next_id: u64,
 }
 
 impl State {
-    fn remove_flow(&mut self, id: u64) {
-        if let Some(flow) = self.flows.remove(&id) {
-            self.peers.remove(&flow.peer);
-        }
-    }
-
     fn remove_lane(&mut self, id: u64) {
         if self.lanes.remove(&id).is_some() {
             if let Some(slot) = self.pool.iter_mut().find(|slot| **slot == Some(id)) {
@@ -78,14 +84,7 @@ impl State {
             }
 
             // Drop sessions pinned to the closed lane so new packets allocate a fresh session ID.
-            self.flows.retain(|_, flow| {
-                if flow.lane == id {
-                    self.peers.remove(&flow.peer);
-                    false
-                } else {
-                    true
-                }
-            });
+            self.peers.retain(|_, flow| flow.lane != id);
         }
     }
 
@@ -93,12 +92,12 @@ impl State {
         &mut self,
         peer: SocketAddr,
         limit: usize,
-        spawn: impl FnOnce(u64, mpsc::Receiver<QueuedDatagram>),
-    ) -> Option<(u64, &Flow)> {
-        if let Some(&id) = self.peers.get(&peer) {
-            return Some((id, &self.flows[&id]));
+        spawn: impl FnOnce(u64, mpsc::Receiver<QueuedDatagram>, LaneFlows),
+    ) -> Option<(u64, u64, InFlight)> {
+        if let Some(flow) = self.peers.get(&peer) {
+            return Some((flow.id, flow.lane, flow.activity.busy()));
         }
-        if self.flows.len() >= limit {
+        if self.peers.len() >= limit {
             return None;
         }
 
@@ -111,24 +110,34 @@ impl State {
             Some(lane) => lane,
             None => {
                 let (tx, rx) = mpsc::channel(POOL_QUEUE);
-                self.lanes.insert(id, tx);
+                let lane_flows = Arc::new(Mutex::new(HashMap::new()));
+                self.lanes.insert(
+                    id,
+                    Lane {
+                        tx,
+                        flows: lane_flows.clone(),
+                    },
+                );
                 self.pool[slot] = Some(id);
-                spawn(id, rx);
+                spawn(id, rx, lane_flows);
                 id
             }
         };
 
-        self.peers.insert(peer, id);
-        let flow = self
-            .flows
-            .entry(id)
-            .insert_entry(Flow {
-                peer,
-                lane,
-                activity: Arc::default(),
-            })
-            .into_mut();
-        Some((id, flow))
+        let activity = Arc::<Activity>::default();
+        let in_flight = activity.busy();
+        // Register in the lane's reply table before any outbound packet is queued.
+        if let Some(entry) = self.lanes.get(&lane) {
+            entry.flows.lock().unwrap().insert(
+                id,
+                LaneFlow {
+                    peer,
+                    activity: Arc::clone(&activity),
+                },
+            );
+        }
+        self.peers.insert(peer, Flow { id, lane, activity });
+        Some((id, lane, in_flight))
     }
 }
 
@@ -138,118 +147,172 @@ pub(crate) async fn run(client: Client, connection: Connection) -> io::Result<()
         limits,
         streams,
     } = client;
+    let socket = Arc::new(socket);
 
     let state = Arc::new(Mutex::new(State {
         peers: HashMap::new(),
-        flows: HashMap::new(),
         lanes: HashMap::new(),
         pool: vec![None; streams],
         next_id: 0,
     }));
-    let (reply_tx, mut reply_rx) = mpsc::channel::<Reply>(CLIENT_REPLY_QUEUE);
 
-    // Inbound loop: read local UDP datagrams, map each peer to a pooled lane, and enqueue.
+    // Inbound loop: batch ready UDP datagrams, route once under the state lock, and enqueue.
     let receive = async {
         let mut buf = vec![0; RECV_SIZE];
+        let mut arena = BytesMut::with_capacity(RECV_ARENA_SIZE);
+        let mut batch = Vec::with_capacity(RECV_BATCH);
+        let mut overflow = Vec::new();
         let mut burst = Burst::default();
 
         loop {
             burst.step().await;
-            let (len, peer) = socket.recv_from(&mut buf).await?;
-            if len > MAX_PAYLOAD {
-                continue;
-            }
+            batch.clear();
 
-            let mut lane_id = 0;
-            let mut pending = None;
-            let result = std::future::poll_fn(|cx| {
-                // Keep one producer per lane; do not hold the state lock
-                // while waiting for queue capacity.
+            // Wait for at least one packet, then drain already-queued packets without blocking.
+            std::future::poll_fn(|cx| {
+                while batch.len() < RECV_BATCH {
+                    match socket.poll_recv_from(cx, &mut buf) {
+                        Poll::Ready(Ok((len, peer))) => {
+                            if len <= MAX_PAYLOAD {
+                                if arena.capacity() < len {
+                                    arena.reserve(RECV_ARENA_SIZE.max(len));
+                                }
+                                arena.extend_from_slice(&buf[..len]);
+                                batch.push((peer, arena.split().freeze()));
+                            }
+                        }
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending if batch.is_empty() => return Poll::Pending,
+                        Poll::Pending => break,
+                    }
+                }
+                Poll::Ready(Ok(()))
+            })
+            .await?;
+
+            overflow.clear();
+
+            // Route and non-blockingly enqueue the whole batch under a single state lock.
+            {
                 let mut s = state.lock().unwrap();
-                if pending.is_none() {
-                    let Some((id, flow)) = s.route(peer, limits.sessions, |id, rx| {
-                        let state = Arc::downgrade(&state);
-                        let connection = connection.clone();
-                        let replies = reply_tx.clone();
+                for (peer, payload) in batch.drain(..) {
+                    let Some((id, lane_id, in_flight)) =
+                        s.route(peer, limits.sessions, |id, rx, lane_flows| {
+                            let state = Arc::downgrade(&state);
+                            let connection = connection.clone();
+                            let socket = Arc::clone(&socket);
 
-                        awak::spawn(async move {
-                            if let Err(e) = run_lane(connection, &state, id, rx, replies).await {
-                                log::debug!("UDP client lane ended: {e}");
-                            }
-                            if let Some(state) = state.upgrade() {
-                                state.lock().unwrap().remove_lane(id);
-                            }
+                            awak::spawn(async move {
+                                if let Err(e) = run_lane(connection, socket, lane_flows, rx).await {
+                                    log::debug!("UDP client lane ended: {e}");
+                                }
+                                if let Some(state) = state.upgrade() {
+                                    state.lock().unwrap().remove_lane(id);
+                                }
+                            })
+                            .detach();
                         })
-                        .detach();
-                    }) else {
-                        return Poll::Ready(Ok(()));
+                    else {
+                        continue;
                     };
 
-                    lane_id = flow.lane;
-                    pending = Some(QueuedDatagram {
-                        packet: Datagram {
-                            id,
-                            payload: Bytes::copy_from_slice(&buf[..len]),
-                        },
-                        in_flight: flow.activity.busy(),
-                    });
+                    let queued = QueuedDatagram {
+                        packet: Datagram { id, payload },
+                        in_flight,
+                    };
+
+                    // Preserve per-lane FIFO ordering if an earlier packet in this batch overflowed.
+                    if overflow
+                        .iter()
+                        .any(|(pending_lane, _)| *pending_lane == lane_id)
+                    {
+                        overflow.push((lane_id, queued));
+                        continue;
+                    }
+
+                    let Some(lane) = s.lanes.get_mut(&lane_id) else {
+                        continue;
+                    };
+                    if let Err(err) = lane.tx.try_send(queued) {
+                        if err.is_full() {
+                            overflow.push((lane_id, err.into_inner()));
+                        } else {
+                            log::debug!("UDP client lane {lane_id} closed");
+                            s.remove_lane(lane_id);
+                        }
+                    }
                 }
+            }
 
-                let Some(tx) = s.lanes.get_mut(&lane_id) else {
-                    return Poll::Ready(Err(io::Error::other("UDP lane closed")));
-                };
-                poll_enqueue(tx, &mut pending, cx).map_err(|err| {
-                    s.remove_lane(lane_id);
-                    io::Error::other(err)
+            // Fall back to async waiting only for packets that hit a full lane queue.
+            for (lane_id, queued) in overflow.drain(..) {
+                let mut pending = Some(queued);
+                let result = std::future::poll_fn(|cx| {
+                    let mut s = state.lock().unwrap();
+                    let Some(lane) = s.lanes.get_mut(&lane_id) else {
+                        return Poll::Ready(Err(io::Error::other("UDP lane closed")));
+                    };
+                    poll_enqueue(&mut lane.tx, &mut pending, cx).map_err(|err| {
+                        s.remove_lane(lane_id);
+                        io::Error::other(err)
+                    })
                 })
-            })
-            .await;
+                .await;
 
-            if let Err(e) = result {
-                log::debug!("UDP client packet for lane {lane_id}: {e}");
+                if let Err(e) = result {
+                    log::debug!("UDP client packet for lane {lane_id}: {e}");
+                }
             }
         }
-    };
-
-    // Outbound loop: deliver decoded replies back to their originating local peer.
-    let deliver = async {
-        let mut burst = Burst::default();
-        while let Some((peer, payload, _in_flight)) = reply_rx.next().await {
-            burst.step().await;
-            if let Err(e) = socket.send_to(&payload, peer).await {
-                log::debug!("UDP client reply to {peer}: {e}");
-            }
-        }
-        Ok(())
     };
 
     // Idle eviction loop: drop inactive peer->session mappings without closing shared lanes.
     let sweep = async {
         let mut ticks = interval(limits.sweep());
+        let mut evicted: Vec<(u64, u64, LaneFlows)> = Vec::new();
         loop {
             ticks.tick().await;
-            let mut state = state.lock().unwrap();
-            let expired: Vec<_> = state
-                .flows
-                .iter()
-                .filter(|(_, flow)| flow.activity.is_idle(limits.idle))
-                .map(|(&id, _)| id)
-                .collect();
-            for id in expired {
-                state.remove_flow(id);
+            evicted.clear();
+
+            {
+                let mut state = state.lock().unwrap();
+                let State { peers, lanes, .. } = &mut *state;
+                peers.retain(|_, flow| {
+                    if flow.activity.is_idle(limits.idle) {
+                        if let Some(lane) = lanes.get(&flow.lane) {
+                            evicted.push((flow.lane, flow.id, lane.flows.clone()));
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+
+            // Remove expired IDs from per-lane shards outside the main state lock.
+            if !evicted.is_empty() {
+                evicted.sort_unstable_by_key(|(lane_id, ..)| *lane_id);
+                let mut idx = 0;
+                while idx < evicted.len() {
+                    let lane_id = evicted[idx].0;
+                    let mut map = evicted[idx].2.lock().unwrap();
+                    while idx < evicted.len() && evicted[idx].0 == lane_id {
+                        map.remove(&evicted[idx].1);
+                        idx += 1;
+                    }
+                }
             }
         }
     };
 
-    until_either(receive, until_either(deliver, sweep)).await
+    until_either(receive, sweep).await
 }
 
 async fn run_lane(
     connection: Connection,
-    state: &Weak<Mutex<State>>,
-    lane: u64,
+    socket: Arc<UdpSocket>,
+    flows: LaneFlows,
     rx: mpsc::Receiver<QueuedDatagram>,
-    mut replies: mpsc::Sender<Reply>,
 ) -> io::Result<()> {
     let mut request = http::Request::new(());
     request
@@ -274,20 +337,18 @@ async fn run_lane(
         while let Some(packet) = reader.next().await? {
             burst.step().await;
 
-            let Some(state) = state.upgrade() else { break };
+            // Lookup only touches this lane's shard, avoiding global state contention.
             let destination = {
-                let state = state.lock().unwrap();
-                state
-                    .flows
+                let flows = flows.lock().unwrap();
+                flows
                     .get(&packet.id)
-                    .filter(|flow| flow.lane == lane)
                     .map(|flow| (flow.peer, flow.activity.busy()))
             };
 
-            if let Some((peer, in_flight)) = destination {
-                enqueue(&mut replies, (peer, packet.payload, in_flight))
-                    .await
-                    .map_err(io::Error::other)?;
+            if let Some((peer, _in_flight)) = destination {
+                if let Err(e) = socket.send_to(&packet.payload, peer).await {
+                    log::debug!("UDP client reply to {peer}: {e}");
+                }
             }
         }
         Ok(())

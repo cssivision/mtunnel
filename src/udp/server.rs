@@ -1,26 +1,30 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicUsize, Ordering},
     Arc,
 };
+use std::task::{ready, Context, Poll};
 
 use awak::net::UdpSocket;
-use awak::time::interval;
+use awak::time::{interval, Interval};
 use bytes::Bytes;
-use futures_channel::{mpsc, oneshot};
-use futures_util::future::{select, Either};
 use h2::server::SendResponse;
 use http::{HeaderValue, Response, StatusCode};
 
 use super::{
-    enqueue,
-    frame::{write_loop, Reader},
-    h2_error, Activity, Burst, Datagram, Limits, QueuedDatagram, HEADER, MAX_PAYLOAD,
-    MAX_POOL_STREAMS, POOLED, POOL_QUEUE, RECV_SIZE,
+    frame::{poll_flush, Batch, Reader, BATCH_PACKETS},
+    h2_error, Activity, Datagram, InFlight, Limits, HEADER, MAX_PAYLOAD, MAX_POOL_STREAMS, POOLED,
+    RECV_SIZE,
 };
-use crate::{config, connection::until_either};
+use crate::config;
+
+const READ_POOL_BATCH: usize = 32;
+const REPLY_READ_CAP: usize = 32;
+const LANE_BURST: u8 = 16;
 
 /// Shared server-side UDP proxy managing pooled HTTP/2 lanes and upstream sockets.
 #[derive(Clone)]
@@ -133,73 +137,19 @@ impl Backend {
         response
             .headers_mut()
             .insert(HEADER, HeaderValue::from_static(POOLED));
-        let mut send = respond.send_response(response, false).map_err(h2_error)?;
+        let send = respond.send_response(response, false).map_err(h2_error)?;
 
         let backend = self.clone();
         awak::spawn(async move {
             let _permit = permit;
-            let reader = Reader::new(recv);
-            let (tx, rx) = mpsc::channel(POOL_QUEUE);
-
-            let result =
-                until_either(backend.read_pool(reader, tx), write_loop(&mut send, rx)).await;
-            if let Err(e) = result {
+            let mut lane = Lane::new(backend, recv, send);
+            if let Err(e) = (&mut lane).await {
                 log::debug!("UDP server lane ended: {e}");
             }
-            send.send_reset(h2::Reason::CANCEL);
+            lane.send.send_reset(h2::Reason::CANCEL);
         })
         .detach();
         Ok(())
-    }
-
-    async fn read_pool(
-        &self,
-        mut reader: Reader,
-        replies: mpsc::Sender<QueuedDatagram>,
-    ) -> io::Result<()> {
-        // Session IDs are scoped to a single pooled HTTP/2 stream, so no global lock is needed.
-        let mut sessions = HashMap::<u64, Session>::new();
-        let mut ticks = interval(self.0.limits.sweep());
-        let mut burst = Burst::default();
-
-        loop {
-            burst.step().await;
-
-            // Do not cancel a partially read datagram when the timer ticks.
-            let mut next = std::pin::pin!(reader.next());
-            let packet = loop {
-                match select(std::pin::pin!(ticks.tick()), next.as_mut()).await {
-                    Either::Right((packet, _)) => break packet?,
-                    Either::Left(_) => {
-                        sessions.retain(|_, session| session.active(self.0.limits));
-                    }
-                }
-            };
-
-            let Some(packet) = packet else { return Ok(()) };
-            let Datagram { id, payload } = packet;
-
-            match sessions.entry(id) {
-                std::collections::hash_map::Entry::Occupied(entry) => {
-                    if let Err(e) = entry.get().forward(&payload).await {
-                        log::debug!("UDP upstream send: {e}");
-                        entry.remove();
-                    }
-                }
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    match self.open(id, replies.clone()) {
-                        Ok(Some(session)) => match session.forward(&payload).await {
-                            Ok(()) => {
-                                entry.insert(session);
-                            }
-                            Err(e) => log::debug!("UDP upstream send: {e}"),
-                        },
-                        Ok(None) => {}
-                        Err(e) => log::debug!("UDP upstream socket: {e}"),
-                    }
-                }
-            }
-        }
     }
 
     fn open_socket(&self) -> io::Result<Option<(Permit, UdpSocket)>> {
@@ -212,102 +162,233 @@ impl Backend {
         let socket = connected_socket(self.0.targets[idx])?;
         Ok(Some((permit, socket)))
     }
-
-    fn open(&self, id: u64, replies: mpsc::Sender<QueuedDatagram>) -> io::Result<Option<Session>> {
-        let Some((permit, socket)) = self.open_socket()? else {
-            return Ok(None);
-        };
-
-        let upstream = Arc::new(PooledSocket {
-            socket,
-            activity: Arc::default(),
-            failed: AtomicBool::new(false),
-            _permit: permit,
-        });
-
-        let read = upstream.clone();
-        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-        awak::spawn(async move {
-            if let Err(e) = read.replies(id, replies, cancel_rx).await {
-                read.failed.store(true, Ordering::Relaxed);
-                log::debug!("UDP upstream session ended: {e}");
-            }
-        })
-        .detach();
-
-        Ok(Some(Session {
-            upstream,
-            _cancel: cancel_tx,
-        }))
-    }
 }
 
-/// Server-side UDP flow handle tying an upstream socket to its receive-task cancellation token.
+/// Connected upstream UDP socket with activity tracking and its capacity [`Permit`].
 struct Session {
-    upstream: Arc<PooledSocket>,
-    _cancel: oneshot::Sender<()>,
+    socket: UdpSocket,
+    activity: Arc<Activity>,
+    _permit: Permit,
 }
 
 impl Session {
     fn active(&self, limits: Limits) -> bool {
-        !self.upstream.failed.load(Ordering::Relaxed)
-            && !self.upstream.activity.is_idle(limits.idle)
+        !self.activity.is_idle(limits.idle)
     }
+}
 
-    async fn forward(&self, payload: &[u8]) -> io::Result<()> {
-        if self.upstream.failed.load(Ordering::Relaxed) {
-            return Err(io::Error::other("UDP upstream receive task ended"));
+/// Single `Future` driving concurrent inbound forwarding, outbound reply polling, and idle sweeps.
+struct Lane {
+    backend: Backend,
+    reader: Reader,
+    send: h2::SendStream<Bytes>,
+    sessions: HashMap<u64, Session>,
+    poll_order: VecDeque<u64>,
+    ticks: Interval,
+    buf: Vec<u8>,
+    batch: Batch,
+    flushing: Option<Bytes>,
+    active: Vec<InFlight>,
+    pending_send: Option<(u64, Bytes, InFlight)>,
+    burst: u8,
+}
+
+impl Lane {
+    fn new(backend: Backend, recv: h2::RecvStream, send: h2::SendStream<Bytes>) -> Self {
+        let ticks = interval(backend.0.limits.sweep());
+        Self {
+            backend,
+            reader: Reader::new(recv),
+            send,
+            sessions: HashMap::new(),
+            poll_order: VecDeque::new(),
+            ticks,
+            buf: vec![0; RECV_SIZE],
+            batch: Batch::default(),
+            flushing: None,
+            active: Vec::with_capacity(BATCH_PACKETS),
+            pending_send: None,
+            burst: 0,
         }
-        let _in_flight = self.upstream.activity.busy();
-        send_upstream(&self.upstream.socket, payload).await
+    }
+
+    fn poll_pending_send(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let Some((id, payload, _)) = &self.pending_send else {
+            return Poll::Ready(());
+        };
+        let id = *id;
+        if let Some(session) = self.sessions.get(&id) {
+            if let Err(e) = ready!(poll_send_upstream(&session.socket, payload, cx)) {
+                log::debug!("UDP upstream send: {e}");
+                self.sessions.remove(&id);
+            }
+        }
+        self.pending_send = None;
+        Poll::Ready(())
+    }
+
+    fn forward_packet(&mut self, cx: &mut Context<'_>, packet: Datagram) -> Poll<()> {
+        let Datagram { id, payload } = packet;
+
+        match self.sessions.entry(id) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let in_flight = entry.get().activity.busy();
+                match poll_send_upstream(&entry.get().socket, &payload, cx) {
+                    Poll::Pending => {
+                        self.pending_send = Some((id, payload, in_flight));
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Ok(())) => {}
+                    Poll::Ready(Err(e)) => {
+                        log::debug!("UDP upstream send: {e}");
+                        entry.remove();
+                    }
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let (permit, socket) = match self.backend.open_socket() {
+                    Ok(Some(opened)) => opened,
+                    Ok(None) => return Poll::Ready(()),
+                    Err(e) => {
+                        log::debug!("UDP upstream socket: {e}");
+                        return Poll::Ready(());
+                    }
+                };
+                let activity = Arc::<Activity>::default();
+                let in_flight = activity.busy();
+                let send_res = poll_send_upstream(&socket, &payload, cx);
+                if let Poll::Ready(Err(e)) = send_res {
+                    log::debug!("UDP upstream send: {e}");
+                    return Poll::Ready(());
+                }
+
+                entry.insert(Session {
+                    socket,
+                    activity,
+                    _permit: permit,
+                });
+                self.poll_order.push_back(id);
+
+                if send_res.is_pending() {
+                    self.pending_send = Some((id, payload, in_flight));
+                    return Poll::Pending;
+                }
+            }
+        }
+
+        Poll::Ready(())
+    }
+
+    fn poll_inbound(&mut self, cx: &mut Context<'_>, more_work: &mut bool) -> Poll<io::Result<()>> {
+        ready!(self.poll_pending_send(cx));
+
+        for _ in 0..READ_POOL_BATCH {
+            let Some(packet) = ready!(self.reader.poll_next(cx))? else {
+                return Poll::Ready(Ok(()));
+            };
+            ready!(self.forward_packet(cx, packet));
+        }
+
+        *more_work = true;
+        Poll::Pending
+    }
+
+    fn poll_outbound(
+        &mut self,
+        cx: &mut Context<'_>,
+        more_work: &mut bool,
+    ) -> Poll<io::Result<()>> {
+        if let Some(ref mut chunk) = self.flushing {
+            ready!(poll_flush(chunk, &mut self.send, cx))?;
+            self.flushing = None;
+            self.active.clear();
+        }
+
+        let mut remaining = self.poll_order.len();
+        while remaining > 0 && self.batch.can_append() && self.active.len() < BATCH_PACKETS {
+            remaining -= 1;
+            let Some(id) = self.poll_order.pop_front() else {
+                break;
+            };
+            let Some(session) = self.sessions.get(&id) else {
+                continue;
+            };
+
+            let mut remove = false;
+            for _ in 0..REPLY_READ_CAP {
+                if !self.batch.can_append() || self.active.len() >= BATCH_PACKETS {
+                    break;
+                }
+                match session.socket.poll_recv(cx, &mut self.buf) {
+                    Poll::Pending => break,
+                    Poll::Ready(Ok(n)) if n <= MAX_PAYLOAD => {
+                        self.batch.push(id, &self.buf[..n]);
+                        self.active.push(session.activity.busy());
+                    }
+                    Poll::Ready(Ok(_)) => {}
+                    Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => {}
+                    Poll::Ready(Err(e)) => {
+                        log::debug!("UDP upstream session ended: {e}");
+                        remove = true;
+                        break;
+                    }
+                }
+            }
+
+            if remove {
+                self.sessions.remove(&id);
+            } else {
+                self.poll_order.push_back(id);
+            }
+        }
+
+        let hit_batch_cap = !self.batch.can_append() || self.active.len() >= BATCH_PACKETS;
+
+        if !self.batch.is_empty() {
+            let mut chunk = self.batch.take();
+            if poll_flush(&mut chunk, &mut self.send, cx)?.is_pending() {
+                self.flushing = Some(chunk);
+                return Poll::Pending;
+            }
+            self.active.clear();
+        }
+
+        if hit_batch_cap {
+            *more_work = true;
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
-/// Connected upstream UDP socket with activity tracking and its capacity [`Permit`].
-struct PooledSocket {
-    socket: UdpSocket,
-    activity: Arc<Activity>,
-    failed: AtomicBool,
-    _permit: Permit,
-}
+impl Future for Lane {
+    type Output = io::Result<()>;
 
-impl PooledSocket {
-    async fn replies(
-        &self,
-        id: u64,
-        mut replies: mpsc::Sender<QueuedDatagram>,
-        mut cancel: oneshot::Receiver<()>,
-    ) -> io::Result<()> {
-        let mut buf = vec![0; RECV_SIZE];
-        let mut burst = Burst::default();
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         loop {
-            burst.step().await;
-            // Idle eviction stops the next read, but cannot cancel a reply
-            // already read from the socket and waiting for queue capacity.
-            let result = match select(&mut cancel, std::pin::pin!(self.socket.recv(&mut buf))).await
-            {
-                Either::Left(_) => return Ok(()),
-                Either::Right((result, _)) => result,
-            };
-            match result {
-                Ok(n) if n <= MAX_PAYLOAD => {
-                    let in_flight = self.activity.busy();
-                    enqueue(
-                        &mut replies,
-                        QueuedDatagram {
-                            packet: Datagram {
-                                id,
-                                payload: Bytes::copy_from_slice(&buf[..n]),
-                            },
-                            in_flight,
-                        },
-                    )
-                    .await
-                    .map_err(io::Error::other)?;
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {}
-                Err(e) => return Err(e),
+            let mut more_work = false;
+
+            if let Poll::Ready(res) = self.poll_inbound(cx, &mut more_work) {
+                return Poll::Ready(res);
+            }
+
+            if let Poll::Ready(Err(e)) = self.poll_outbound(cx, &mut more_work) {
+                return Poll::Ready(Err(e));
+            }
+
+            let limits = self.backend.0.limits;
+            while self.ticks.poll_tick(cx).is_ready() {
+                self.sessions.retain(|_, session| session.active(limits));
+            }
+
+            if !more_work {
+                return Poll::Pending;
+            }
+
+            self.burst = self.burst.wrapping_add(1);
+            if self.burst >= LANE_BURST {
+                self.burst = 0;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
             }
         }
     }
@@ -324,13 +405,13 @@ fn connected_socket(addr: SocketAddr) -> io::Result<UdpSocket> {
     Ok(socket)
 }
 
-async fn send_upstream(socket: &UdpSocket, data: &[u8]) -> io::Result<()> {
-    match socket.send(data).await {
-        Ok(_) => Ok(()),
+fn poll_send_upstream(socket: &UdpSocket, data: &[u8], cx: &Context<'_>) -> Poll<io::Result<()>> {
+    match ready!(socket.poll_send(cx, data)) {
+        Ok(_) => Poll::Ready(Ok(())),
         Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
             log::debug!("UDP upstream send: {e}");
-            Ok(())
+            Poll::Ready(Ok(()))
         }
-        Err(e) => Err(e),
+        Err(e) => Poll::Ready(Err(e)),
     }
 }
