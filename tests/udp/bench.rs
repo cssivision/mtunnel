@@ -17,6 +17,7 @@ use bench_support::{
 use getopts::Options;
 use tunnel::{Certificates, Tunnel, UdpConfig};
 
+/// Tunnel stream-pool and worker-thread configuration for one benchmark variant.
 #[derive(Clone, Copy)]
 struct Mode {
     streams: Option<usize>,
@@ -53,6 +54,7 @@ impl Mode {
     }
 }
 
+/// Parsed CLI parameters controlling UDP benchmark workloads and iterations.
 struct Settings {
     runs: usize,
     seconds: Duration,
@@ -63,6 +65,7 @@ struct Settings {
     burst: Option<usize>,
 }
 
+/// Non-blocking UDP packet generator and RTT collector across multiple client sockets.
 struct Traffic<'a> {
     sockets: &'a [UdpSocket],
     fds: Vec<libc::pollfd>,
@@ -130,10 +133,13 @@ impl<'a> Traffic<'a> {
         if ready == 0 {
             return Ok(());
         }
+
         for (i, (fd, socket)) in self.fds.iter().zip(self.sockets).enumerate() {
             if fd.revents == 0 {
                 continue;
             }
+
+            // Cap reads per socket per poll cycle so one active peer cannot starve others.
             for _ in 0..64 {
                 match socket.recv(&mut self.buf) {
                     Ok(n) if n == self.payload.len() && self.buf[..8] == self.tag => {
@@ -151,10 +157,12 @@ impl<'a> Traffic<'a> {
                     Err(e) => return Err(e),
                 }
             }
+
             if Instant::now() >= deadline {
                 break;
             }
         }
+
         Ok(())
     }
 }
@@ -173,11 +181,13 @@ fn workload(
     };
     let burst = settings.burst.unwrap_or_else(|| (rate / 1000).max(1));
     let interval = Duration::try_from_secs_f64(burst as f64 / rate as f64).map_err(invalid)?;
+
     let start = Instant::now();
     let end = start
         .checked_add(settings.seconds)
         .ok_or_else(|| invalid("duration out of range"))?;
     let mut tick = start;
+
     while traffic.sent.len() < packets {
         let now = Instant::now();
         if !churn && now >= end {
@@ -188,6 +198,7 @@ fn workload(
             traffic.drain(deadline.saturating_duration_since(now), deadline)?;
             continue;
         }
+
         for _ in 0..burst.min(packets - traffic.sent.len()) {
             traffic.send()?;
         }
@@ -197,11 +208,14 @@ fn workload(
             .max(now);
         traffic.drain(Duration::ZERO, tick)?;
     }
+
+    // Allow late echoes a short tail window to arrive after pacing completes.
     let elapsed = start.elapsed().as_secs_f64();
     let deadline = Instant::now() + Duration::from_millis(300);
     while traffic.rtts.len() < traffic.sent.len() && Instant::now() < deadline {
         traffic.drain(deadline.saturating_duration_since(Instant::now()), deadline)?;
     }
+
     let sent = traffic.sent.len() as f64;
     let echoed = traffic.rtts.len() as f64;
     let mut result = percentiles(&mut traffic.rtts)?;

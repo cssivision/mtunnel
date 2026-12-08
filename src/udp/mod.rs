@@ -15,8 +15,12 @@ pub(crate) use server::Backend;
 
 pub(crate) const HEADER: &str = "mtunnel-udp";
 pub(crate) const POOLED: &str = "pooled-v1";
+
+// Maximum UDP datagram payload over IPv4 (65535 - 20 IP - 8 UDP).
 const MAX_PAYLOAD: usize = 65_507;
+// Read one byte past MAX_PAYLOAD so oversized datagrams can be detected and dropped.
 const RECV_SIZE: usize = MAX_PAYLOAD + 1;
+
 const POOL_QUEUE: usize = 64;
 const CLIENT_REPLY_QUEUE: usize = 128;
 const MAX_POOL_STREAMS: usize = 64;
@@ -42,6 +46,7 @@ struct Datagram {
 /// or being written. Starts the idle period when the last write finishes.
 struct Activity(Mutex<ActivityState>);
 
+/// Tracks the last completion timestamp and number of in-flight datagrams for a session.
 struct ActivityState {
     last_progress: Instant,
     pending: usize,
@@ -114,12 +119,14 @@ impl Limits {
     fn new(idle: Option<u64>, sessions: Option<usize>) -> io::Result<Self> {
         let secs = idle.unwrap_or(60);
         let sessions = sessions.unwrap_or(1024);
+
         if secs == 0 || sessions == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "udp_idle_secs and udp_max_sessions must be positive",
             ));
         }
+
         Ok(Self {
             idle: Duration::from_secs(secs),
             sessions,
@@ -143,18 +150,20 @@ impl Burst {
     // Let the other direction and the idle timer run even with a hot socket.
     async fn step(&mut self) {
         self.0 += 1;
-        if self.0 == 64 {
-            self.0 = 0;
-            let mut yielded = false;
-            std::future::poll_fn(|cx| {
-                if std::mem::replace(&mut yielded, true) {
-                    Poll::Ready(())
-                } else {
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
-            })
-            .await;
+        if self.0 < 64 {
+            return;
         }
+
+        self.0 = 0;
+        let mut yielded = false;
+        std::future::poll_fn(|cx| {
+            if std::mem::replace(&mut yielded, true) {
+                Poll::Ready(())
+            } else {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        })
+        .await;
     }
 }

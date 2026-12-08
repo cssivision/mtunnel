@@ -24,6 +24,7 @@ pub fn timed_out(e: &io::Error) -> bool {
     )
 }
 
+/// Background loopback UDP echo server with optional upstream source-port reporting.
 pub struct Echo {
     pub addr: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -38,6 +39,7 @@ impl Echo {
         socket.set_write_timeout(Some(Duration::from_millis(100)))?;
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
+
         let thread = thread::spawn(move || {
             let mut buf = vec![0; BUFFER];
             while !stopped.load(Ordering::Relaxed) {
@@ -60,6 +62,7 @@ impl Echo {
                 }
             }
         });
+
         Ok(Self {
             addr,
             stop,
@@ -86,6 +89,7 @@ pub fn handshake(socket: &UdpSocket) -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut buf = [0; 8];
     socket.set_read_timeout(Some(Duration::from_millis(150)))?;
+
     while Instant::now() < deadline {
         let nonce = NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes();
         socket.send(&nonce)?;
@@ -96,6 +100,7 @@ pub fn handshake(socket: &UdpSocket) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     }
+
     Err(io::Error::other(
         "UDP tunnel did not echo the warmup payload",
     ))

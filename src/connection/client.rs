@@ -15,10 +15,12 @@ pub async fn run(config: config::Client) -> io::Result<()> {
         .expect("invalid domain name")
         .to_owned();
     let buffer_size = tcp::copy_buffer_size(config.buffer_size);
+
     let udp = udp::Client::bind(&config)?;
     let h2 = Connection::new(tls_config.clone(), remote_addr, domain_name.clone());
-
     let tcp = tcp::run_client(listener, h2, buffer_size);
+
+    // Run UDP on a separate HTTP/2 connection so heavy UDP traffic cannot starve TCP streams.
     if let Some(udp) = udp {
         let h2 = Connection::new(tls_config, remote_addr, domain_name);
         until_either(tcp, udp::run_client(udp, h2)).await

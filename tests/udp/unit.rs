@@ -59,6 +59,7 @@ fn check_records(chunks: Vec<Bytes>, expected: Vec<(u64, Bytes)>, error: Option<
         awak::time::timeout(Duration::from_secs(5), async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
+
             let _server = awak::spawn(async move {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut connection = h2::server::handshake(socket.compat()).await.unwrap();
@@ -72,13 +73,16 @@ fn check_records(chunks: Vec<Bytes>, expected: Vec<(u64, Bytes)>, error: Option<
                 stream.send_data(Bytes::new(), true).unwrap();
                 let _ = connection.accept().await;
             });
+
             let socket = TcpStream::connect(addr).await.unwrap();
+            // Use a tiny initial window so multi-chunk flow-control releases are exercised.
             let (client, conn) = h2::client::Builder::new()
                 .initial_window_size(11)
                 .handshake::<_, Bytes>(socket.compat())
                 .await
                 .unwrap();
             let _client = awak::spawn(conn);
+
             let (response, _) = client
                 .ready()
                 .await
@@ -86,11 +90,13 @@ fn check_records(chunks: Vec<Bytes>, expected: Vec<(u64, Bytes)>, error: Option<
                 .send_request(http::Request::new(()), true)
                 .unwrap();
             let mut reader = Reader::new(response.await.unwrap().into_body());
+
             for (id, payload) in expected {
                 let packet = reader.next().await.unwrap().unwrap();
                 assert_eq!(packet.id, id);
                 assert_eq!(packet.payload, payload);
             }
+
             match error {
                 Some(kind) => match reader.next().await {
                     Err(e) => assert_eq!(e.kind(), kind),

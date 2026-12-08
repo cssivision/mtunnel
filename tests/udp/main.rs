@@ -46,6 +46,7 @@ fn check_tcp(front_addr: std::net::SocketAddr, upstream: &TcpListener) -> io::Re
 fn udp_loopback() -> io::Result<()> {
     let certs = Certificates::new()?;
     let echo = socket::Echo::start(true)?;
+
     for streams in [None, Some(1), Some(4), Some(8)] {
         let tcp = TcpListener::bind(LOOPBACK)?;
         let config = |enabled_on_server| UdpConfig {
@@ -56,11 +57,14 @@ fn udp_loopback() -> io::Result<()> {
             enabled_on_server,
         };
         let tunnel = Tunnel::start(&certs, tcp.local_addr()?, Some(config(true)), Some(4))?;
+
         let a = socket::client(tunnel.addr)?;
         let b = socket::client(tunnel.addr)?;
         let c = socket::client(tunnel.addr)?;
         socket::handshake(&a)?;
         socket::handshake(&b)?;
+
+        // Each admitted peer must keep its own upstream UDP socket/port.
         a.send(b"what-port")?;
         b.send(b"what-port")?;
         let mut a_port = [0; 2];
@@ -68,6 +72,8 @@ fn udp_loopback() -> io::Result<()> {
         assert_eq!(recv(&a, &mut a_port)?, 2);
         assert_eq!(recv(&b, &mut b_port)?, 2);
         assert_ne!(a_port, b_port, "shared upstream UDP port with {streams:?}");
+
+        // Exercise zero-length, MTU-sized, multi-chunk, and max-payload datagrams.
         let mut buf = vec![0; socket::BUFFER];
         for size in [0, 1, 1400, 16_384, 32_000, 65_507] {
             let a_payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
@@ -77,20 +83,27 @@ fn udp_loopback() -> io::Result<()> {
             }
             a.send(&a_payload)?;
             b.send(&b_payload)?;
+
             let n = recv(&a, &mut buf)?;
             assert_eq!(&buf[..n], &a_payload);
             let n = recv(&b, &mut buf)?;
             assert_eq!(&buf[..n], &b_payload);
         }
+
+        // Session limit is 2: a third peer is dropped until the active ones expire.
         no_reply(&c, b"must-drop")?;
-        // Let the two admitted peers expire before admitting the third.
         thread::sleep(Duration::from_millis(2200));
         socket::handshake(&c)?;
+
+        // TCP forwarding must keep working alongside active UDP forwarding.
         check_tcp(tunnel.addr, &tcp)?;
         drop(tunnel);
+
+        // When UDP is disabled on the server, TCP continues to work and UDP is rejected.
         let tunnel = Tunnel::start(&certs, tcp.local_addr()?, Some(config(false)), Some(4))?;
         check_tcp(tunnel.addr, &tcp)?;
         no_reply(&socket::client(tunnel.addr)?, b"disabled")?;
     }
+
     Ok(())
 }

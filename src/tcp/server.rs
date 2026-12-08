@@ -42,9 +42,11 @@ impl Backend {
             );
             return Ok(());
         }
+
         self.next = self.next.wrapping_add(1);
         let addr = self.addrs[self.next % self.addrs.len()];
         let buffer_size = self.buffer_size;
+
         log::debug!("accept h2 stream");
         let recv_stream = request.into_body();
         let send_stream = respond
@@ -77,6 +79,7 @@ impl Backend {
             }
         })
         .detach();
+
         Ok(())
     }
 }

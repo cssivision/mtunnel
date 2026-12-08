@@ -84,11 +84,13 @@ fn medians(samples: &[Metrics]) -> Metrics {
 }
 
 // Keep cases in workload order so rows for different modes are adjacent.
+/// Benchmark workload group holding per-mode metric samples across runs.
 struct Case {
     name: String,
     modes: Vec<(String, Vec<Metrics>)>,
 }
 
+/// Collects benchmark samples across runs and prints a median summary table.
 pub struct Report {
     runs: usize,
     cases: Vec<Case>,
@@ -210,6 +212,7 @@ fn print_table(headers: &[&str], rows: &[Vec<String>], text_columns: usize) {
     println!("{border}");
 }
 
+/// OS-level CPU time, resident memory, and open file descriptor snapshot for a child process.
 pub struct ProcessMetrics {
     pub cpu_ms: f64,
     #[allow(dead_code)] // Only UDP reports RSS and descriptors.

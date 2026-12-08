@@ -15,6 +15,7 @@ use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
 const CERT: &[u8] = include_bytes!("tls/localhost-cert.pem");
 const KEY: &[u8] = include_bytes!("tls/localhost-test-key.pem");
 
+/// Local TLS + HTTP/2 test peer for testing [`Connection`] directly without spawning `mtunnel`.
 pub struct Peer {
     listener: TcpListener,
     addr: SocketAddr,

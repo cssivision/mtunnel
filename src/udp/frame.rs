@@ -7,6 +7,7 @@ use futures_util::stream::StreamExt;
 
 use super::{h2_error, Burst, Datagram, QueuedDatagram, MAX_PAYLOAD};
 
+// Wire record layout: [8-byte big-endian session id][2-byte big-endian length][payload].
 const RECORD_HEADER: usize = 10;
 const BATCH_SIZE: usize = 16 * 1024;
 const BATCH_PACKETS: usize = 32;
@@ -41,6 +42,7 @@ impl Reader {
 
     async fn fill(&mut self, to: &mut [u8]) -> io::Result<usize> {
         let mut offset = 0;
+
         while offset < to.len() {
             if self.chunk.is_empty() {
                 match self.body.data().await {
@@ -51,16 +53,19 @@ impl Reader {
                     None => break,
                 }
             }
+
             let size = self.chunk.len().min(to.len() - offset);
             to[offset..offset + size].copy_from_slice(&self.chunk[..size]);
             self.chunk.advance(size);
             self.release_drained_chunk()?;
             offset += size;
         }
+
         Ok(offset)
     }
 
     pub(super) async fn next(&mut self) -> io::Result<Option<Datagram>> {
+        // Fast path: header already resides in the buffered DATA chunk.
         let (id, len) = if self.chunk.len() >= RECORD_HEADER {
             (self.chunk.get_u64(), self.chunk.get_u16() as usize)
         } else {
@@ -74,21 +79,26 @@ impl Reader {
             (header.get_u64(), header.get_u16() as usize)
         };
         self.release_drained_chunk()?;
+
         if len > MAX_PAYLOAD {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "oversize UDP record",
             ));
         }
+
+        // Fast path: zero-copy split when the entire payload fits in the current chunk.
         if self.chunk.len() >= len {
             let payload = self.chunk.split_to(len);
             self.release_drained_chunk()?;
             return Ok(Some(Datagram { id, payload }));
         }
+
         let mut payload = vec![0; len];
         if self.fill(&mut payload).await? != len {
             return Err(truncated());
         }
+
         Ok(Some(Datagram {
             id,
             payload: payload.into(),
@@ -121,8 +131,10 @@ impl Batch {
         // Keep the remaining buffer capacity for the next batch; BytesMut can
         // also reclaim the front once h2 has dropped the previous batch.
         let mut batch = self.0.split().freeze();
+
         while !batch.is_empty() {
             send.reserve_capacity(batch.len());
+
             let capacity = std::future::poll_fn(|cx| {
                 let available = send.capacity();
                 if available > 0 {
@@ -134,11 +146,13 @@ impl Batch {
             .await
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "UDP stream closed"))?
             .map_err(h2_error)?;
+
             if capacity > 0 {
                 send.send_data(batch.split_to(capacity.min(batch.len())), false)
                     .map_err(h2_error)?;
             }
         }
+
         Ok(())
     }
 }
@@ -149,11 +163,15 @@ pub(super) async fn write_loop(
 ) -> io::Result<()> {
     let mut burst = Burst::default();
     let mut batch = Batch::default();
+    // Hold InFlight guards until the coalesced batch is handed to h2.
     let mut active = Vec::with_capacity(BATCH_PACKETS);
+
     while let Some(packet) = rx.next().await {
         burst.step().await;
         batch.push(packet.packet.id, &packet.packet.payload);
         active.push(packet.in_flight);
+
+        // Drain immediately ready packets up to the batch budget to amortize DATA framing.
         for _ in 1..BATCH_PACKETS {
             if !batch.can_append() {
                 break;
@@ -162,9 +180,11 @@ pub(super) async fn write_loop(
             batch.push(packet.packet.id, &packet.packet.payload);
             active.push(packet.in_flight);
         }
+
         batch.flush(send).await?;
         active.clear();
     }
+
     Ok(())
 }
 

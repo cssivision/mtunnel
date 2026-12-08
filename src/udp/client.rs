@@ -76,6 +76,8 @@ impl State {
             if let Some(slot) = self.pool.iter_mut().find(|slot| **slot == Some(id)) {
                 *slot = None;
             }
+
+            // Drop sessions pinned to the closed lane so new packets allocate a fresh session ID.
             self.flows.retain(|_, flow| {
                 if flow.lane == id {
                     self.peers.remove(&flow.peer);
@@ -99,8 +101,11 @@ impl State {
         if self.flows.len() >= limit {
             return None;
         }
+
         let id = self.next_id;
         self.next_id = id.wrapping_add(1);
+
+        // Assign the session to a pooled lane slot, spawning the lane lazily if empty.
         let slot = (id % self.pool.len() as u64) as usize;
         let lane = match self.pool[slot] {
             Some(lane) => lane,
@@ -112,6 +117,7 @@ impl State {
                 id
             }
         };
+
         self.peers.insert(peer, id);
         let flow = self
             .flows
@@ -132,6 +138,7 @@ pub(crate) async fn run(client: Client, connection: Connection) -> io::Result<()
         limits,
         streams,
     } = client;
+
     let state = Arc::new(Mutex::new(State {
         peers: HashMap::new(),
         flows: HashMap::new(),
@@ -140,15 +147,19 @@ pub(crate) async fn run(client: Client, connection: Connection) -> io::Result<()
         next_id: 0,
     }));
     let (reply_tx, mut reply_rx) = mpsc::channel::<Reply>(CLIENT_REPLY_QUEUE);
+
+    // Inbound loop: read local UDP datagrams, map each peer to a pooled lane, and enqueue.
     let receive = async {
         let mut buf = vec![0; RECV_SIZE];
         let mut burst = Burst::default();
+
         loop {
             burst.step().await;
             let (len, peer) = socket.recv_from(&mut buf).await?;
             if len > MAX_PAYLOAD {
                 continue;
             }
+
             let mut lane_id = 0;
             let mut pending = None;
             let result = std::future::poll_fn(|cx| {
@@ -160,6 +171,7 @@ pub(crate) async fn run(client: Client, connection: Connection) -> io::Result<()
                         let state = Arc::downgrade(&state);
                         let connection = connection.clone();
                         let replies = reply_tx.clone();
+
                         awak::spawn(async move {
                             if let Err(e) = run_lane(connection, &state, id, rx, replies).await {
                                 log::debug!("UDP client lane ended: {e}");
@@ -172,6 +184,7 @@ pub(crate) async fn run(client: Client, connection: Connection) -> io::Result<()
                     }) else {
                         return Poll::Ready(Ok(()));
                     };
+
                     lane_id = flow.lane;
                     pending = Some(QueuedDatagram {
                         packet: Datagram {
@@ -181,6 +194,7 @@ pub(crate) async fn run(client: Client, connection: Connection) -> io::Result<()
                         in_flight: flow.activity.busy(),
                     });
                 }
+
                 let Some(tx) = s.lanes.get_mut(&lane_id) else {
                     return Poll::Ready(Err(io::Error::other("UDP lane closed")));
                 };
@@ -190,11 +204,14 @@ pub(crate) async fn run(client: Client, connection: Connection) -> io::Result<()
                 })
             })
             .await;
+
             if let Err(e) = result {
                 log::debug!("UDP client packet for lane {lane_id}: {e}");
             }
         }
     };
+
+    // Outbound loop: deliver decoded replies back to their originating local peer.
     let deliver = async {
         let mut burst = Burst::default();
         while let Some((peer, payload, _in_flight)) = reply_rx.next().await {
@@ -205,6 +222,8 @@ pub(crate) async fn run(client: Client, connection: Connection) -> io::Result<()
         }
         Ok(())
     };
+
+    // Idle eviction loop: drop inactive peer->session mappings without closing shared lanes.
     let sweep = async {
         let mut ticks = interval(limits.sweep());
         loop {
@@ -221,6 +240,7 @@ pub(crate) async fn run(client: Client, connection: Connection) -> io::Result<()
             }
         }
     };
+
     until_either(receive, until_either(deliver, sweep)).await
 }
 
@@ -235,6 +255,7 @@ async fn run_lane(
     request
         .headers_mut()
         .insert(HEADER, http::HeaderValue::from_static(POOLED));
+
     let (mut send, response) =
         timeout(Duration::from_secs(3), connection.request(request)).await??;
     if !response.status().is_success()
@@ -246,11 +267,13 @@ async fn run_lane(
         send.send_reset(h2::Reason::CANCEL);
         return Err(io::Error::other("server did not accept UDP protocol"));
     }
+
     let mut reader = Reader::new(response.into_body());
     let receive = async {
         let mut burst = Burst::default();
         while let Some(packet) = reader.next().await? {
             burst.step().await;
+
             let Some(state) = state.upgrade() else { break };
             let destination = {
                 let state = state.lock().unwrap();
@@ -260,6 +283,7 @@ async fn run_lane(
                     .filter(|flow| flow.lane == lane)
                     .map(|flow| (flow.peer, flow.activity.busy()))
             };
+
             if let Some((peer, in_flight)) = destination {
                 enqueue(&mut replies, (peer, packet.payload, in_flight))
                     .await
@@ -268,6 +292,7 @@ async fn run_lane(
         }
         Ok(())
     };
+
     let result = until_either(write_loop(&mut send, rx), receive).await;
     send.send_reset(h2::Reason::CANCEL);
     result

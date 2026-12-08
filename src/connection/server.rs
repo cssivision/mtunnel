@@ -26,13 +26,16 @@ pub async fn run(cfg: config::Server) -> io::Result<()> {
     let remote_addrs = cfg.remote_socket_addrs();
     let udp = udp::Backend::from_config(&cfg)?;
     let buffer_size = tcp::copy_buffer_size(cfg.buffer_size);
+
     loop {
         let (stream, addr) = listener.accept().await?;
         let _ = stream.set_nodelay(true);
         log::debug!("accept tcp from {:?}", addr);
+
         let tls_acceptor = tls_acceptor.clone();
         let remote_addrs = remote_addrs.clone();
         let udp = udp.clone();
+
         awak::spawn(async move {
             match timeout(ACCEPT_TLS_TIMEOUT, tls_acceptor.accept(stream)).await {
                 Ok(stream) => match stream {
@@ -72,8 +75,11 @@ async fn proxy(
     .map_err(io::Error::other)?;
 
     let mut tcp = tcp::Backend::new(addrs, buffer_size);
+
     while let Some(request) = h2.accept().await {
         let (request, mut respond) = request.map_err(io::Error::other)?;
+
+        // Dispatch pooled UDP control streams by header; all other requests are TCP tunnels.
         if let Some(header) = request.headers().get(udp::HEADER) {
             let result = match &udp_backend {
                 Some(backend) if header == udp::POOLED => {
@@ -95,7 +101,9 @@ async fn proxy(
             }
             continue;
         }
+
         tcp.accept(request, respond)?;
     }
+
     Ok(())
 }

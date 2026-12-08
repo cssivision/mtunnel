@@ -21,9 +21,13 @@ pub struct Client {
     pub ca_certificate: String,
     #[serde(default)]
     pub buffer_size: Option<usize>,
+    /// Local UDP bind address; enables UDP forwarding when set.
     pub udp_local_addr: Option<SocketAddr>,
+    /// Number of pooled HTTP/2 streams used for multiplexed UDP forwarding.
     pub udp_streams: Option<usize>,
+    /// Seconds of inactivity before an idle client UDP session is evicted.
     pub udp_idle_secs: Option<u64>,
+    /// Maximum number of concurrent UDP client peer sessions.
     pub udp_max_sessions: Option<usize>,
 }
 
@@ -36,12 +40,16 @@ pub struct Server {
     pub server_key: String,
     #[serde(default)]
     pub buffer_size: Option<usize>,
+    /// Comma-separated upstream UDP target addresses; enables server-side UDP forwarding when set.
     pub udp_remote_addr: Option<String>,
+    /// Seconds of inactivity before an idle upstream UDP socket is closed.
     pub udp_idle_secs: Option<u64>,
+    /// Maximum number of concurrent upstream UDP sessions across all lanes.
     pub udp_max_sessions: Option<usize>,
 }
 
 impl Server {
+    /// Parses comma-separated upstream UDP targets from `udp_remote_addr`.
     pub(crate) fn udp_targets(&self) -> io::Result<Vec<SocketAddr>> {
         self.udp_remote_addr
             .as_deref()

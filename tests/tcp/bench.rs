@@ -91,6 +91,7 @@ fn session(mut socket: TcpStream) -> io::Result<()> {
     socket.write_all(b"K")
 }
 
+/// Multi-threaded loopback TCP server serving echo, upload, and download benchmark modes.
 struct Upstream {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -179,12 +180,15 @@ fn transfer(addr: SocketAddr, count: usize, total: usize, upload: bool) -> io::R
     let mut sockets = Vec::with_capacity(count);
     let mut header = [if upload { b'U' } else { b'D' }; 9];
     header[1..].copy_from_slice(&(size as u64).to_be_bytes());
+
     for _ in 0..count {
         let mut socket = client(addr)?;
         socket.write_all(&header)?;
         check_reply(&mut socket, b"R")?;
         sockets.push(socket);
     }
+
+    // Release all worker threads together after handshakes so setup cost is excluded.
     let gate = Barrier::new(count);
     thread::scope(|scope| -> io::Result<f64> {
         let handles: Vec<_> = sockets
@@ -205,6 +209,7 @@ fn transfer(addr: SocketAddr, count: usize, total: usize, upload: bool) -> io::R
                 })
             })
             .collect();
+
         let mut first = None::<Instant>;
         let mut last = None::<Instant>;
         for handle in handles {
@@ -214,6 +219,7 @@ fn transfer(addr: SocketAddr, count: usize, total: usize, upload: bool) -> io::R
             first = Some(first.map_or(start, |p| p.min(start)));
             last = Some(last.map_or(end, |p| p.max(end)));
         }
+
         Ok((size * count) as f64
             / MIB as f64
             / last.unwrap().duration_since(first.unwrap()).as_secs_f64())

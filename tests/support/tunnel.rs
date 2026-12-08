@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 pub const LOOPBACK: (Ipv4Addr, u16) = (Ipv4Addr::LOCALHOST, 0);
 
+/// Temporary directory holding embedded `localhost` TLS certificates and test configs.
 pub struct Certificates(PathBuf);
 
 impl Certificates {
@@ -45,6 +46,7 @@ impl Drop for Certificates {
     }
 }
 
+/// UDP tunnel parameters passed to [`Tunnel::start`] for integration tests and benchmarks.
 pub struct UdpConfig {
     pub target: SocketAddr,
     pub streams: Option<usize>,
@@ -53,6 +55,7 @@ pub struct UdpConfig {
     pub enabled_on_server: bool,
 }
 
+/// Spawned `mtunnel` child process configured with both client and server on loopback.
 pub struct Tunnel {
     pub addr: SocketAddr,
     child: Child,
@@ -71,6 +74,7 @@ impl Tunnel {
         let server = TcpListener::bind(LOOPBACK)?;
         let addr = front.local_addr()?;
         let server_addr = server.local_addr()?;
+
         let (mut client_udp, mut server_udp) = (String::new(), String::new());
         if let Some(udp) = udp {
             // Check that this TCP port can be used as a UDP port as well.
@@ -89,6 +93,7 @@ impl Tunnel {
                 );
             }
         }
+
         let config = format!(
             "[client]\nlocal_addr = \"{addr}\"\nremote_addr = \"{server_addr}\"\n\
              domain_name = \"localhost\"\nca_certificate = \"cert.pem\"\n{client_udp}\n\
@@ -96,6 +101,7 @@ impl Tunnel {
              server_cert = \"cert.pem\"\nserver_key = \"key.pem\"\n{server_udp}\n",
         );
         fs::write(certs.0.join("mtunnel.toml"), config)?;
+
         let log = certs.0.join("mtunnel.log");
         let output = File::create(&log)?;
         let mut command = Command::new(binary);
@@ -107,6 +113,7 @@ impl Tunnel {
         if let Some(workers) = workers {
             command.env("AWAK_WORKERS", workers.to_string());
         }
+
         // The CLI binds its own sockets; release both reservations just before spawn.
         drop((front, server));
         let mut tunnel = Self {
@@ -114,6 +121,7 @@ impl Tunnel {
             child: command.spawn()?,
             log,
         };
+
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if let Some(status) = tunnel.child.try_wait()? {

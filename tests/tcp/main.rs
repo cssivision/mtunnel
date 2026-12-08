@@ -80,6 +80,7 @@ fn h2_open_stream_after_cancellation_and_reconnect() -> io::Result<()> {
             assert!(timeout(Duration::from_millis(30), client.new_stream())
                 .await
                 .is_err());
+
             let (close_tx, close_rx) = oneshot::channel::<()>();
             let _server = awak::spawn(async move {
                 let mut h2 = peer.accept().await?;
@@ -91,11 +92,14 @@ fn h2_open_stream_after_cancellation_and_reconnect() -> io::Result<()> {
                 let _send = respond
                     .send_response(http::Response::new(()), false)
                     .map_err(io::Error::other)?;
+
+                // Wait until the client drops the first connection, rejecting unexpected streams.
                 match select(pin!(h2.accept()), close_rx).await {
                     Either::Right((Ok(()), _)) => {}
                     _ => return Err(io::Error::other("unexpected stream before reconnect")),
                 }
                 drop(h2);
+
                 let mut h2 = peer.accept().await?;
                 // Neither caller can get a response until both have opened
                 // their stream. This catches serialization of response waits.
@@ -113,10 +117,12 @@ fn h2_open_stream_after_cancellation_and_reconnect() -> io::Result<()> {
                         .send_response(http::Response::new(()), true)
                         .map_err(io::Error::other)?;
                 }
+
                 while h2.accept().await.is_some() {}
                 Ok::<_, io::Error>(())
             });
 
+            // Open the first stream on the initial connection, then force a reconnect.
             let mut stream = client.new_stream().await?;
             assert_eq!(stream.stream_id().as_u32(), 1);
             close_tx
@@ -128,6 +134,8 @@ fn h2_open_stream_after_cancellation_and_reconnect() -> io::Result<()> {
                     .await
                     .is_err()
             );
+
+            // Both concurrent opens must succeed on the reconnected HTTP/2 session.
             let mut other = client.clone();
             let (a, b) = try_join(client.new_stream(), other.new_stream()).await?;
             let mut stream_ids = [a.stream_id().as_u32(), b.stream_id().as_u32()];

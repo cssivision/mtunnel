@@ -26,6 +26,7 @@ use crate::{config, connection::until_either};
 #[derive(Clone)]
 pub(crate) struct Backend(Arc<Inner>);
 
+/// Shared UDP backend configuration and atomic counters for active sessions and lanes.
 struct Inner {
     targets: Vec<SocketAddr>,
     limits: Limits,
@@ -34,6 +35,7 @@ struct Inner {
     next: AtomicUsize,
 }
 
+/// Distinguishes between an upstream UDP socket slot and a pooled HTTP/2 lane slot.
 #[derive(Clone, Copy)]
 enum PermitKind {
     Session,
@@ -93,6 +95,7 @@ impl Backend {
         if targets.is_empty() {
             return Ok(None);
         }
+
         let limits = Limits::new(cfg.udp_idle_secs, cfg.udp_max_sessions)?;
         Ok(Some(Self(Arc::new(Inner {
             targets,
@@ -125,16 +128,19 @@ impl Backend {
                 .map_err(h2_error)?;
             return Ok(());
         };
+
         let mut response = Response::new(());
         response
             .headers_mut()
             .insert(HEADER, HeaderValue::from_static(POOLED));
         let mut send = respond.send_response(response, false).map_err(h2_error)?;
+
         let backend = self.clone();
         awak::spawn(async move {
             let _permit = permit;
             let reader = Reader::new(recv);
             let (tx, rx) = mpsc::channel(POOL_QUEUE);
+
             let result =
                 until_either(backend.read_pool(reader, tx), write_loop(&mut send, rx)).await;
             if let Err(e) = result {
@@ -151,11 +157,14 @@ impl Backend {
         mut reader: Reader,
         replies: mpsc::Sender<QueuedDatagram>,
     ) -> io::Result<()> {
+        // Session IDs are scoped to a single pooled HTTP/2 stream, so no global lock is needed.
         let mut sessions = HashMap::<u64, Session>::new();
         let mut ticks = interval(self.0.limits.sweep());
         let mut burst = Burst::default();
+
         loop {
             burst.step().await;
+
             // Do not cancel a partially read datagram when the timer ticks.
             let mut next = std::pin::pin!(reader.next());
             let packet = loop {
@@ -166,8 +175,10 @@ impl Backend {
                     }
                 }
             };
+
             let Some(packet) = packet else { return Ok(()) };
             let Datagram { id, payload } = packet;
+
             match sessions.entry(id) {
                 std::collections::hash_map::Entry::Occupied(entry) => {
                     if let Err(e) = entry.get().forward(&payload).await {
@@ -196,6 +207,7 @@ impl Backend {
         else {
             return Ok(None);
         };
+
         let idx = self.0.next.fetch_add(1, Ordering::Relaxed) % self.0.targets.len();
         let socket = connected_socket(self.0.targets[idx])?;
         Ok(Some((permit, socket)))
@@ -205,12 +217,14 @@ impl Backend {
         let Some((permit, socket)) = self.open_socket()? else {
             return Ok(None);
         };
+
         let upstream = Arc::new(PooledSocket {
             socket,
             activity: Arc::default(),
             failed: AtomicBool::new(false),
             _permit: permit,
         });
+
         let read = upstream.clone();
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
         awak::spawn(async move {
@@ -220,6 +234,7 @@ impl Backend {
             }
         })
         .detach();
+
         Ok(Some(Session {
             upstream,
             _cancel: cancel_tx,
