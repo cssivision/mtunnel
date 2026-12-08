@@ -26,6 +26,7 @@ use crate::{
 
 type Reply = (SocketAddr, Bytes, InFlight);
 
+/// Bound client-side UDP listener and pooling parameters.
 pub(crate) struct Client {
     socket: UdpSocket,
     limits: Limits,
@@ -47,12 +48,14 @@ impl Client {
     }
 }
 
+/// Active client UDP session bound to a specific pooled HTTP/2 lane.
 struct Flow {
     peer: SocketAddr,
     lane: u64,
     activity: Arc<Activity>,
 }
 
+/// Client-side routing table mapping local peer addresses and session IDs onto pooled lanes.
 struct State {
     peers: HashMap<SocketAddr, u64>,
     flows: HashMap<u64, Flow>,

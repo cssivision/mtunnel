@@ -33,9 +33,11 @@ type ClientTx = (
     oneshot::Sender<(h2_client::ResponseFuture, h2::SendStream<Bytes>)>,
 );
 
+/// Reconnecting HTTP/2 client connection handle shared across tunnel tasks.
 #[derive(Clone)]
 pub struct Connection(Arc<Inner>);
 
+/// Shared state backing [`Connection`], holding dial parameters and the stream request sender.
 pub struct Inner {
     tls_config: Arc<rustls::ClientConfig>,
     addr: SocketAddr,

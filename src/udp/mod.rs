@@ -23,23 +23,23 @@ const MAX_POOL_STREAMS: usize = 64;
 const DEFAULT_POOL_STREAMS: usize = 4;
 
 fn pool_streams(configured: Option<usize>) -> io::Result<usize> {
-    let streams = configured.unwrap_or(DEFAULT_POOL_STREAMS);
-    if !(1..=MAX_POOL_STREAMS).contains(&streams) {
-        return Err(io::Error::new(
+    match configured.unwrap_or(DEFAULT_POOL_STREAMS) {
+        streams @ 1..=MAX_POOL_STREAMS => Ok(streams),
+        _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("udp_streams must be between 1 and {MAX_POOL_STREAMS}"),
-        ));
+        )),
     }
-    Ok(streams)
 }
 
+/// A single UDP datagram tagged with its multiplexed session ID.
 struct Datagram {
     id: u64,
     payload: Bytes,
 }
 
-// Keep an idle session alive while a datagram is waiting for capacity, queued,
-// or being written. Start the idle period when the last write finishes.
+/// Keeps an idle session alive while a datagram is waiting for capacity, queued,
+/// or being written. Starts the idle period when the last write finishes.
 struct Activity(Mutex<ActivityState>);
 
 struct ActivityState {
@@ -70,6 +70,7 @@ impl Activity {
     }
 }
 
+/// RAII guard that marks an [`Activity`] busy until the associated datagram completes.
 struct InFlight {
     activity: Arc<Activity>,
 }
@@ -82,6 +83,7 @@ impl Drop for InFlight {
     }
 }
 
+/// Outbound or reply datagram paired with its [`InFlight`] activity guard.
 struct QueuedDatagram {
     packet: Datagram,
     in_flight: InFlight,
@@ -101,6 +103,7 @@ async fn enqueue<T>(tx: &mut mpsc::Sender<T>, packet: T) -> Result<(), mpsc::Sen
     std::future::poll_fn(|cx| poll_enqueue(tx, &mut packet, cx)).await
 }
 
+/// Validated UDP idle timeout and maximum concurrent session limits.
 #[derive(Clone, Copy)]
 struct Limits {
     idle: Duration,
@@ -132,6 +135,7 @@ pub(crate) fn h2_error(e: h2::Error) -> io::Error {
     io::Error::other(e)
 }
 
+/// Cooperative yield counter that prevents a busy UDP loop from starving sibling tasks.
 #[derive(Default)]
 struct Burst(u8);
 

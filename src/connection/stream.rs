@@ -6,6 +6,7 @@ use bytes::Bytes;
 use futures_io::{AsyncRead, AsyncWrite};
 use h2::{Reason, StreamId};
 
+/// Bidirectional `AsyncRead` + `AsyncWrite` stream backed by an HTTP/2 stream pair.
 pub struct Stream {
     pub send_stream: SendStream,
     pub recv_stream: RecvStream,
@@ -28,6 +29,7 @@ impl Stream {
     }
 }
 
+/// Receive half of a [`Stream`], buffering leftover bytes from the current `DATA` frame.
 pub struct RecvStream {
     inner: h2::RecvStream,
     buf: Bytes,
@@ -57,6 +59,7 @@ impl RecvStream {
     }
 }
 
+/// Send half of a [`Stream`], managing HTTP/2 capacity reservation and reset checks.
 pub struct SendStream {
     inner: h2::SendStream<Bytes>,
 }

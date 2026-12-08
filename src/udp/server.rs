@@ -22,6 +22,7 @@ use super::{
 };
 use crate::{config, connection::until_either};
 
+/// Shared server-side UDP proxy managing pooled HTTP/2 lanes and upstream sockets.
 #[derive(Clone)]
 pub(crate) struct Backend(Arc<Inner>);
 
@@ -48,6 +49,7 @@ impl PermitKind {
     }
 }
 
+/// RAII capacity guard that releases a server session or lane slot when dropped.
 struct Permit {
     inner: Arc<Inner>,
     kind: PermitKind,
@@ -225,6 +227,7 @@ impl Backend {
     }
 }
 
+/// Server-side UDP flow handle tying an upstream socket to its receive-task cancellation token.
 struct Session {
     upstream: Arc<PooledSocket>,
     _cancel: oneshot::Sender<()>,
@@ -245,6 +248,7 @@ impl Session {
     }
 }
 
+/// Connected upstream UDP socket with activity tracking and its capacity [`Permit`].
 struct PooledSocket {
     socket: UdpSocket,
     activity: Arc<Activity>,

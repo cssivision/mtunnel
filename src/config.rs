@@ -5,12 +5,14 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+/// Top-level TOML configuration; may enable a client, a server, or both.
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Config {
     pub client: Option<Client>,
     pub server: Option<Server>,
 }
 
+/// Client-side tunnel settings for TCP listening, TLS/HTTP2 uplink, and optional UDP forwarding.
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Client {
     pub local_addr: SocketAddr,
@@ -25,6 +27,7 @@ pub struct Client {
     pub udp_max_sessions: Option<usize>,
 }
 
+/// Server-side tunnel settings for TLS termination and upstream TCP/UDP targets.
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Server {
     pub local_addr: SocketAddr,

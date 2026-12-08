@@ -11,6 +11,7 @@ const RECORD_HEADER: usize = 10;
 const BATCH_SIZE: usize = 16 * 1024;
 const BATCH_PACKETS: usize = 32;
 
+/// Framed record reader decoding `(id, payload)` UDP datagrams from an HTTP/2 body.
 pub(super) struct Reader {
     body: h2::RecvStream,
     chunk: Bytes,
@@ -99,6 +100,7 @@ fn truncated() -> io::Error {
     io::Error::new(io::ErrorKind::UnexpectedEof, "truncated UDP record")
 }
 
+/// Reusable write buffer that coalesces multiple UDP records into a single HTTP/2 `DATA` flush.
 #[derive(Default)]
 struct Batch(BytesMut);
 
