@@ -9,7 +9,7 @@ use futures_rustls::{
     server::TlsStream,
     TlsAcceptor,
 };
-use mtunnel::connection::Connection;
+use mtunnel::Connection;
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
 
 const CERT: &[u8] = include_bytes!("tls/localhost-cert.pem");

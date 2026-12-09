@@ -2,7 +2,7 @@ use std::future::pending;
 use std::io;
 
 use mtunnel::args::parse_args;
-use mtunnel::connection::{client, server};
+use mtunnel::{client::Client, server::Server};
 
 fn main() -> io::Result<()> {
     env_logger::init();
@@ -12,17 +12,20 @@ fn main() -> io::Result<()> {
         log::info!("config: \n{}", toml::ser::to_string_pretty(&cfg).unwrap());
 
         if let Some(cfg) = cfg.client {
-            awak::spawn(async {
-                if let Err(err) = client::run(cfg).await {
+            let client = Client::new(&cfg)?;
+            awak::spawn(async move {
+                if let Err(err) = client.listen().await {
                     log::error!("client fail: {:?}", err);
                 }
             })
             .detach();
         }
+
         if let Some(cfg) = cfg.server {
-            awak::spawn(async {
-                if let Err(err) = server::run(cfg).await {
-                    log::error!("client fail: {:?}", err);
+            let server = Server::new(&cfg)?;
+            awak::spawn(async move {
+                if let Err(err) = server.serve().await {
+                    log::error!("server fail: {:?}", err);
                 }
             })
             .detach();

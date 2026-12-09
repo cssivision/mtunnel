@@ -1,9 +1,9 @@
 use std::collections::{HashMap, VecDeque};
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -17,66 +17,144 @@ use futures_util::stream::Stream;
 
 use super::{
     frame::{poll_flush, Batch, Reader, BATCH_PACKETS},
-    idle_timeout, poll_enqueue, pool_streams, sweep_interval, Datagram, HEADER, MAX_PAYLOAD,
-    POOLED, POOL_QUEUE, RECV_SIZE,
+    poll_enqueue, Datagram, HEADER, IDLE_TIMEOUT, MAX_PAYLOAD, POOLED, POOL_QUEUE, RECV_SIZE,
 };
-use crate::{config, connection::Connection};
+use crate::{config, Connection};
 
 type StreamFlows = Arc<Mutex<HashMap<u64, StreamFlow>>>;
 type OverflowQueue = VecDeque<(u64, Option<Datagram>)>;
 
 const RECV_ARENA_SIZE: usize = 64 * 1024;
 
-/// Bound client-side UDP listener and pooling parameters.
+/// Client-side UDP listener and pooled HTTP/2 stream coordinator.
 pub(crate) struct Client {
-    socket: UdpSocket,
-    idle: Duration,
-    streams: usize,
+    local_addr: SocketAddr,
+    table: Arc<Mutex<RoutingTable>>,
 }
 
 impl Client {
-    pub(crate) fn bind(config: &config::Client) -> io::Result<Self> {
-        let idle = idle_timeout(config.udp_idle_secs)?;
-        let streams = pool_streams(config.udp_streams)?;
+    pub(crate) fn from_config(config: &config::Client) -> io::Result<Self> {
         Ok(Self {
-            socket: UdpSocket::bind(config.local_addr)?,
-            idle,
-            streams,
+            local_addr: config.local_addr,
+            table: Arc::new(Mutex::new(RoutingTable::new(config.udp_streams()?))),
         })
     }
-}
 
-pub(crate) async fn run(client: Client, connection: Connection) -> io::Result<()> {
-    let Client {
-        socket,
-        idle,
-        streams,
-    } = client;
+    pub(crate) async fn listen(self, connection: Connection) -> io::Result<()> {
+        let socket = Arc::new(UdpSocket::bind(self.local_addr)?);
+        self.spawn_sweeper();
 
-    let pool = StreamPool::new(connection, Arc::new(socket), streams);
-    spawn_idle_sweeper(&pool.table, idle);
+        let mut recv = RecvBatch::new();
+        let mut overflow = OverflowQueue::new();
 
-    Ingress {
-        pool,
-        recv: RecvBatch::new(),
-        overflow: OverflowQueue::new(),
+        poll_fn(|cx| loop {
+            ready!(self.poll_overflow(&mut overflow, cx));
+            ready!(recv.poll(&socket, cx))?;
+            self.dispatch(&connection, &socket, recv.packets.drain(..), &mut overflow);
+        })
+        .await
     }
-    .await
-}
 
-fn spawn_idle_sweeper(table: &Arc<Mutex<RoutingTable>>, idle: Duration) {
-    let table = Arc::downgrade(table);
-    awak::spawn(async move {
-        let mut ticks = interval(sweep_interval(idle));
-        loop {
-            ticks.tick().await;
-            let Some(table) = table.upgrade() else {
-                break;
+    fn spawn_sweeper(&self) {
+        let table = Arc::downgrade(&self.table);
+        awak::spawn(async move {
+            let mut ticks = interval(Duration::from_secs(1));
+            loop {
+                ticks.tick().await;
+                let Some(table) = table.upgrade() else {
+                    break;
+                };
+                table.lock().unwrap().sweep_idle(IDLE_TIMEOUT);
+            }
+        })
+        .detach();
+    }
+
+    fn spawn_stream(
+        &self,
+        connection: &Connection,
+        socket: &Arc<UdpSocket>,
+        id: u64,
+        rx: mpsc::Receiver<Datagram>,
+        flows: StreamFlows,
+    ) {
+        let table = Arc::downgrade(&self.table);
+        let connection = connection.clone();
+        let socket = Arc::clone(socket);
+
+        awak::spawn(async move {
+            if let Err(e) = Relay::run(connection, socket, flows, rx).await {
+                log::debug!("UDP client stream ended: {e}");
+            }
+            if let Some(table) = table.upgrade() {
+                table.lock().unwrap().remove_stream(id);
+            }
+        })
+        .detach();
+    }
+
+    fn dispatch(
+        &self,
+        connection: &Connection,
+        socket: &Arc<UdpSocket>,
+        packets: impl Iterator<Item = (SocketAddr, Bytes)>,
+        overflow: &mut OverflowQueue,
+    ) {
+        let now = Instant::now();
+        let mut table = self.table.lock().unwrap();
+
+        for (peer, payload) in packets {
+            let (id, stream_id, spawned) = table.route(peer, now);
+            if let Some((rx, flows)) = spawned {
+                self.spawn_stream(connection, socket, stream_id, rx, flows);
+            }
+
+            let packet = Datagram { id, payload };
+
+            // Preserve per-stream FIFO ordering if an earlier packet in this batch overflowed.
+            if overflow.iter().any(|(id, _)| *id == stream_id) {
+                overflow.push_back((stream_id, Some(packet)));
+                continue;
+            }
+
+            let Some(stream) = table.streams.get_mut(&stream_id) else {
+                continue;
             };
-            table.lock().unwrap().sweep_idle(idle);
+            if let Err(err) = stream.tx.try_send(packet) {
+                if err.is_full() {
+                    overflow.push_back((stream_id, Some(err.into_inner())));
+                } else {
+                    log::debug!("UDP client stream {stream_id} closed");
+                    table.remove_stream(stream_id);
+                }
+            }
         }
-    })
-    .detach();
+    }
+
+    fn poll_overflow(&self, overflow: &mut OverflowQueue, cx: &mut Context<'_>) -> Poll<()> {
+        while let Some(&mut (stream_id, ref mut pending)) = overflow.front_mut() {
+            ready!(self.poll_send(stream_id, pending, cx));
+            overflow.pop_front();
+        }
+        Poll::Ready(())
+    }
+
+    fn poll_send(
+        &self,
+        stream_id: u64,
+        pending: &mut Option<Datagram>,
+        cx: &mut Context<'_>,
+    ) -> Poll<()> {
+        let mut table = self.table.lock().unwrap();
+        let Some(stream) = table.streams.get_mut(&stream_id) else {
+            return Poll::Ready(());
+        };
+        if let Err(e) = ready!(poll_enqueue(&mut stream.tx, pending, cx)) {
+            log::debug!("UDP client packet for stream {stream_id}: {e}");
+            table.remove_stream(stream_id);
+        }
+        Poll::Ready(())
+    }
 }
 
 /// Per-stream reply lookup entry avoiding global [`RoutingTable`] locking on outbound replies.
@@ -217,99 +295,6 @@ impl RoutingTable {
     }
 }
 
-/// Coordinates pooled HTTP/2 stream lifecycle and datagram dispatch from the UDP listener.
-struct StreamPool {
-    connection: Connection,
-    socket: Arc<UdpSocket>,
-    table: Arc<Mutex<RoutingTable>>,
-}
-
-impl StreamPool {
-    fn new(connection: Connection, socket: Arc<UdpSocket>, streams: usize) -> Self {
-        Self {
-            connection,
-            socket,
-            table: Arc::new(Mutex::new(RoutingTable::new(streams))),
-        }
-    }
-
-    fn spawn_stream(
-        &self,
-        id: u64,
-        rx: mpsc::Receiver<Datagram>,
-        flows: StreamFlows,
-        table: &Weak<Mutex<RoutingTable>>,
-    ) {
-        let table = table.clone();
-        let connection = self.connection.clone();
-        let socket = Arc::clone(&self.socket);
-
-        awak::spawn(async move {
-            if let Err(e) = run_stream(connection, socket, flows, rx).await {
-                log::debug!("UDP client stream ended: {e}");
-            }
-            if let Some(table) = table.upgrade() {
-                table.lock().unwrap().remove_stream(id);
-            }
-        })
-        .detach();
-    }
-
-    fn poll_enqueue(
-        &self,
-        stream_id: u64,
-        pending: &mut Option<Datagram>,
-        cx: &mut Context<'_>,
-    ) -> Poll<()> {
-        let mut table = self.table.lock().unwrap();
-        let Some(stream) = table.streams.get_mut(&stream_id) else {
-            return Poll::Ready(());
-        };
-        if let Err(e) = ready!(poll_enqueue(&mut stream.tx, pending, cx)) {
-            log::debug!("UDP client packet for stream {stream_id}: {e}");
-            table.remove_stream(stream_id);
-        }
-        Poll::Ready(())
-    }
-
-    fn dispatch(
-        &self,
-        packets: impl Iterator<Item = (SocketAddr, Bytes)>,
-        overflow: &mut OverflowQueue,
-    ) {
-        let now = Instant::now();
-        let weak_table = Arc::downgrade(&self.table);
-        let mut table = self.table.lock().unwrap();
-
-        for (peer, payload) in packets {
-            let (id, stream_id, spawned) = table.route(peer, now);
-            if let Some((rx, flows)) = spawned {
-                self.spawn_stream(stream_id, rx, flows, &weak_table);
-            }
-
-            let packet = Datagram { id, payload };
-
-            // Preserve per-stream FIFO ordering if an earlier packet in this batch overflowed.
-            if overflow.iter().any(|(id, _)| *id == stream_id) {
-                overflow.push_back((stream_id, Some(packet)));
-                continue;
-            }
-
-            let Some(stream) = table.streams.get_mut(&stream_id) else {
-                continue;
-            };
-            if let Err(err) = stream.tx.try_send(packet) {
-                if err.is_full() {
-                    overflow.push_back((stream_id, Some(err.into_inner())));
-                } else {
-                    log::debug!("UDP client stream {stream_id} closed");
-                    table.remove_stream(stream_id);
-                }
-            }
-        }
-    }
-}
-
 /// Reusable scratch buffer and arena for batching inbound UDP datagrams off the socket.
 struct RecvBatch {
     buf: Vec<u8>,
@@ -327,13 +312,14 @@ impl RecvBatch {
     }
 
     fn push(&mut self, (len, peer): (usize, SocketAddr)) {
-        if len <= MAX_PAYLOAD {
-            if self.arena.capacity() < len {
-                self.arena.reserve(RECV_ARENA_SIZE.max(len));
-            }
-            self.arena.extend_from_slice(&self.buf[..len]);
-            self.packets.push((peer, self.arena.split().freeze()));
+        if len > MAX_PAYLOAD {
+            return;
         }
+        if self.arena.capacity() < len {
+            self.arena.reserve(RECV_ARENA_SIZE.max(len));
+        }
+        self.arena.extend_from_slice(&self.buf[..len]);
+        self.packets.push((peer, self.arena.split().freeze()));
     }
 
     fn poll(&mut self, socket: &UdpSocket, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -347,69 +333,6 @@ impl RecvBatch {
 
         Poll::Ready(Ok(()))
     }
-}
-
-/// Single `Future` batching inbound UDP packets and draining backpressured streams.
-struct Ingress {
-    pool: StreamPool,
-    recv: RecvBatch,
-    overflow: OverflowQueue,
-}
-
-impl Ingress {
-    fn poll_overflow(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        while let Some(&mut (stream_id, ref mut pending)) = self.overflow.front_mut() {
-            ready!(self.pool.poll_enqueue(stream_id, pending, cx));
-            self.overflow.pop_front();
-        }
-        Poll::Ready(())
-    }
-}
-
-impl Future for Ingress {
-    type Output = io::Result<()>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = &mut *self;
-        ready!(this.poll_overflow(cx));
-        ready!(this.recv.poll(&this.pool.socket, cx))?;
-        this.pool
-            .dispatch(this.recv.packets.drain(..), &mut this.overflow);
-        ready!(this.poll_overflow(cx));
-        Poll::Pending
-    }
-}
-
-async fn run_stream(
-    connection: Connection,
-    socket: Arc<UdpSocket>,
-    flows: StreamFlows,
-    rx: mpsc::Receiver<Datagram>,
-) -> io::Result<()> {
-    let mut request = http::Request::new(());
-    request
-        .headers_mut()
-        .insert(HEADER, http::HeaderValue::from_static(POOLED));
-
-    let (send, response) = timeout(Duration::from_secs(3), connection.request(request)).await??;
-    if !response.status().is_success()
-        || response
-            .headers()
-            .get(HEADER)
-            .is_none_or(|value| value != POOLED)
-    {
-        let mut send = send;
-        send.send_reset(h2::Reason::CANCEL);
-        return Err(io::Error::other("server did not accept UDP protocol"));
-    }
-
-    let mut relay = StreamRelay {
-        outbound: Outbound::new(rx, send),
-        inbound: Inbound::new(socket, flows, response.into_body()),
-    };
-    let result = (&mut relay).await;
-    relay.outbound.send.send_reset(h2::Reason::CANCEL);
-    result
 }
 
 /// Batches queued datagrams for one stream into coalesced HTTP/2 `DATA` frames.
@@ -518,12 +441,46 @@ impl Inbound {
 }
 
 /// Single `Future` driving concurrent [`Outbound`] and [`Inbound`] progress for a pooled stream.
-struct StreamRelay {
+struct Relay {
     outbound: Outbound,
     inbound: Inbound,
 }
 
-impl Future for StreamRelay {
+impl Relay {
+    async fn run(
+        connection: Connection,
+        socket: Arc<UdpSocket>,
+        flows: StreamFlows,
+        rx: mpsc::Receiver<Datagram>,
+    ) -> io::Result<()> {
+        let mut request = http::Request::new(());
+        request
+            .headers_mut()
+            .insert(HEADER, http::HeaderValue::from_static(POOLED));
+
+        let (mut send, response) =
+            timeout(Duration::from_secs(3), connection.request(request)).await??;
+        if !response.status().is_success()
+            || response
+                .headers()
+                .get(HEADER)
+                .is_none_or(|value| value != POOLED)
+        {
+            send.send_reset(h2::Reason::CANCEL);
+            return Err(io::Error::other("server did not accept UDP protocol"));
+        }
+
+        let mut relay = Self {
+            outbound: Outbound::new(rx, send),
+            inbound: Inbound::new(socket, flows, response.into_body()),
+        };
+        let result = (&mut relay).await;
+        relay.outbound.send.send_reset(h2::Reason::CANCEL);
+        result
+    }
+}
+
+impl Future for Relay {
     type Output = io::Result<()>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -531,5 +488,52 @@ impl Future for StreamRelay {
             return Poll::Ready(res);
         }
         self.inbound.poll(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::time::{Duration, Instant};
+
+    use super::RoutingTable;
+
+    #[test]
+    fn routing_table_evicts_only_idle_peers() {
+        let mut table = RoutingTable::new(2);
+        let stale: SocketAddr = (Ipv4Addr::LOCALHOST, 1001).into();
+        let active: SocketAddr = (Ipv4Addr::LOCALHOST, 1002).into();
+        let old = Instant::now() - Duration::from_secs(10);
+
+        let (stale_id, stale_stream, _) = table.route(stale, old);
+        let (active_id, active_stream, _) = table.route(active, old);
+
+        // Simulate inbound reply activity refreshing `active` on its sharded stream map.
+        let now = Instant::now();
+        table
+            .streams
+            .get(&active_stream)
+            .unwrap()
+            .flows
+            .lock()
+            .unwrap()
+            .get_mut(&active_id)
+            .unwrap()
+            .last_active = now;
+
+        table.sweep_idle(Duration::from_secs(5));
+
+        assert!(!table.peers.contains_key(&stale));
+        assert!(!table.streams[&stale_stream]
+            .flows
+            .lock()
+            .unwrap()
+            .contains_key(&stale_id));
+        assert!(table.peers.contains_key(&active));
+        assert!(table.streams[&active_stream]
+            .flows
+            .lock()
+            .unwrap()
+            .contains_key(&active_id));
     }
 }

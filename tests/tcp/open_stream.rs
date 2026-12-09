@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use awak::time::timeout;
 use futures_io::AsyncWrite;
-use mtunnel::connection::Connection;
+use mtunnel::Connection;
 
 use crate::bench_support::{percentiles, Metrics, Report};
 use crate::h2_peer::Peer;

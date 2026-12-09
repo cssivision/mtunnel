@@ -18,45 +18,36 @@ use http::{HeaderValue, Response};
 
 use super::{
     frame::{poll_flush, Batch, Reader, BATCH_PACKETS},
-    h2_error, idle_timeout, sweep_interval, HEADER, MAX_PAYLOAD, POOLED, RECV_SIZE,
+    h2_error, HEADER, IDLE_TIMEOUT, MAX_PAYLOAD, POOLED, RECV_SIZE,
 };
-use crate::config;
+use crate::{config, server::Forward};
 
-/// Shared server-side UDP proxy managing pooled HTTP/2 streams and upstream sockets.
+/// Shared server-side UDP forwarder managing pooled HTTP/2 streams and upstream sockets.
 #[derive(Clone)]
-pub(crate) struct Server {
+pub(crate) struct Forwarder {
     upstream: Arc<Upstream>,
 }
 
-/// Shared upstream target selector and session idle policy.
+/// Shared upstream target selector.
 struct Upstream {
     targets: Vec<SocketAddr>,
-    idle: Duration,
     next: AtomicUsize,
 }
 
-impl Server {
-    pub(crate) fn from_config(cfg: &config::Server) -> io::Result<Option<Self>> {
-        let targets = cfg.udp_targets()?;
-        if targets.is_empty() {
-            return Ok(None);
-        }
-
-        let idle = idle_timeout(cfg.udp_idle_secs)?;
-        Ok(Some(Self {
+impl Forwarder {
+    pub(crate) fn from_config(cfg: &config::Server) -> io::Result<Self> {
+        let targets = cfg.targets()?;
+        Ok(Self {
             upstream: Arc::new(Upstream {
                 targets,
-                idle,
                 next: AtomicUsize::new(0),
             }),
-        }))
+        })
     }
+}
 
-    pub(crate) fn accept(
-        &self,
-        recv: h2::RecvStream,
-        mut respond: SendResponse<Bytes>,
-    ) -> io::Result<()> {
+impl Forward for Forwarder {
+    fn forward(&self, recv: h2::RecvStream, mut respond: SendResponse<Bytes>) -> io::Result<()> {
         let mut response = Response::new(());
         response
             .headers_mut()
@@ -94,8 +85,8 @@ impl Session {
         self.last_active = now;
     }
 
-    fn active(&self, now: Instant, idle: Duration) -> bool {
-        now.saturating_duration_since(self.last_active) < idle
+    fn active(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_active) < IDLE_TIMEOUT
     }
 
     /// Drains ready upstream replies into `batch` until the socket stalls, the batch fills, or the socket fails.
@@ -210,8 +201,7 @@ impl SessionTable {
 
     fn sweep_idle(&mut self) {
         let now = Instant::now();
-        let idle = self.upstream.idle;
-        self.sessions.retain(|_, session| session.active(now, idle));
+        self.sessions.retain(|_, session| session.active(now));
     }
 }
 
@@ -313,7 +303,7 @@ struct Relay {
 
 impl Relay {
     fn new(upstream: Arc<Upstream>, recv: h2::RecvStream, send: h2::SendStream<Bytes>) -> Self {
-        let ticks = interval(sweep_interval(upstream.idle));
+        let ticks = interval(Duration::from_secs(1));
         Self {
             sessions: SessionTable::new(upstream),
             inbound: Inbound::new(recv),

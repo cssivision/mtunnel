@@ -48,11 +48,9 @@ impl Drop for Certificates {
 
 /// UDP tunnel parameters passed to [`Tunnel::start`] for integration tests and benchmarks.
 pub struct UdpConfig {
-    pub mode: &'static str,
-    pub target: SocketAddr,
+    pub client_mode: &'static str,
+    pub server_mode: &'static str,
     pub streams: Option<usize>,
-    pub idle: u64,
-    pub enabled_on_server: bool,
 }
 
 /// Spawned `mtunnel` child process configured with both client and server on loopback.
@@ -65,7 +63,7 @@ pub struct Tunnel {
 impl Tunnel {
     pub fn start(
         certs: &Certificates,
-        tcp_target: SocketAddr,
+        remote_addr: SocketAddr,
         udp: Option<UdpConfig>,
         workers: Option<usize>,
     ) -> io::Result<Self> {
@@ -79,22 +77,17 @@ impl Tunnel {
         if let Some(udp) = udp {
             // Check that this TCP port can be used as a UDP port as well.
             std::net::UdpSocket::bind(addr)?;
-            client_udp = format!("mode = \"{}\"\nudp_idle_secs = {}", udp.mode, udp.idle);
+            client_udp = format!("mode = \"{}\"", udp.client_mode);
             if let Some(streams) = udp.streams {
                 client_udp.push_str(&format!("\nudp_streams = {streams}"));
             }
-            if udp.enabled_on_server {
-                server_udp = format!(
-                    "udp_remote_addr = \"{}\"\nudp_idle_secs = {}",
-                    udp.target, udp.idle,
-                );
-            }
+            server_udp = format!("mode = \"{}\"", udp.server_mode);
         }
 
         let config = format!(
             "[client]\nlocal_addr = \"{addr}\"\nremote_addr = \"{server_addr}\"\n\
              domain_name = \"localhost\"\nca_certificate = \"cert.pem\"\n{client_udp}\n\
-             [server]\nlocal_addr = \"{server_addr}\"\nremote_addr = \"{tcp_target}\"\n\
+             [server]\nlocal_addr = \"{server_addr}\"\nremote_addr = \"{remote_addr}\"\n\
              server_cert = \"cert.pem\"\nserver_key = \"key.pem\"\n{server_udp}\n",
         );
         fs::write(certs.0.join("mtunnel.toml"), config)?;

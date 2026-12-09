@@ -6,7 +6,6 @@ mod tunnel;
 
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, UdpSocket};
-use std::thread;
 use std::time::Duration;
 
 use tunnel::{Certificates, Tunnel, UdpConfig, LOOPBACK};
@@ -42,30 +41,33 @@ fn check_tcp(front_addr: std::net::SocketAddr, upstream: &TcpListener) -> io::Re
     Ok(())
 }
 
+fn bind_shared_upstreams() -> io::Result<(TcpListener, socket::Echo)> {
+    loop {
+        let tcp = TcpListener::bind(LOOPBACK)?;
+        match socket::Echo::start_on(tcp.local_addr()?, true) {
+            Ok(echo) => return Ok((tcp, echo)),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 #[test]
 fn udp_loopback() -> io::Result<()> {
     let certs = Certificates::new()?;
-    let echo = socket::Echo::start(true)?;
+    let (tcp, echo) = bind_shared_upstreams()?;
+    let upstream = echo.addr;
 
     for streams in [None, Some(1), Some(4), Some(8)] {
-        let tcp = TcpListener::bind(LOOPBACK)?;
-        let config = |mode, enabled_on_server| UdpConfig {
-            mode,
-            target: echo.addr,
+        let config = |client_mode, server_mode| UdpConfig {
+            client_mode,
+            server_mode,
             streams,
-            idle: 1,
-            enabled_on_server,
         };
-        let tunnel = Tunnel::start(
-            &certs,
-            tcp.local_addr()?,
-            Some(config("both", true)),
-            Some(4),
-        )?;
+        let tunnel = Tunnel::start(&certs, upstream, Some(config("both", "both")), Some(4))?;
 
         let a = socket::client(tunnel.addr)?;
         let b = socket::client(tunnel.addr)?;
-        let c = socket::client(tunnel.addr)?;
         socket::handshake(&a)?;
         socket::handshake(&b)?;
 
@@ -95,39 +97,18 @@ fn udp_loopback() -> io::Result<()> {
             assert_eq!(&buf[..n], &b_payload);
         }
 
-        // Idle expiry evicts old sessions so subsequent traffic gets a fresh upstream port.
-        thread::sleep(Duration::from_millis(2200));
-        a.send(b"what-port")?;
-        let mut a_new_port = [0; 2];
-        assert_eq!(recv(&a, &mut a_new_port)?, 2);
-        assert_ne!(
-            a_port, a_new_port,
-            "expired session reused old port with {streams:?}"
-        );
-        socket::handshake(&c)?;
-
         // TCP forwarding must keep working alongside active UDP forwarding.
         check_tcp(tunnel.addr, &tcp)?;
         drop(tunnel);
 
         // When UDP is disabled on the server, TCP continues to work and UDP is rejected.
-        let tunnel = Tunnel::start(
-            &certs,
-            tcp.local_addr()?,
-            Some(config("both", false)),
-            Some(4),
-        )?;
+        let tunnel = Tunnel::start(&certs, upstream, Some(config("both", "tcp")), Some(4))?;
         check_tcp(tunnel.addr, &tcp)?;
         no_reply(&socket::client(tunnel.addr)?, b"disabled")?;
         drop(tunnel);
 
         // In UDP-only mode, UDP works while no TCP listener is bound on local_addr.
-        let tunnel = Tunnel::start(
-            &certs,
-            tcp.local_addr()?,
-            Some(config("udp", true)),
-            Some(4),
-        )?;
+        let tunnel = Tunnel::start(&certs, upstream, Some(config("udp", "udp")), Some(4))?;
         let udp_only = socket::client(tunnel.addr)?;
         socket::handshake(&udp_only)?;
         let tcp_err = std::net::TcpStream::connect(tunnel.addr).unwrap_err();

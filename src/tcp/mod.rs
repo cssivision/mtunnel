@@ -6,40 +6,21 @@ use awak::util::{copy_bidirectional_with_sizes, IdleTimeout};
 use crate::Stream;
 
 mod client;
-pub(crate) mod server;
+mod server;
 
-pub(crate) use client::run as run_client;
-pub(crate) use server::Backend;
+pub(crate) use client::Client;
+pub(crate) use server::Forwarder;
 
 const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
-/// Buffer size used by [`proxy`] when the config does not set `buffer_size`.
-///
-/// The throughput plateau starts at 16 KiB, one default HTTP/2 DATA frame.
-/// A larger buffer only costs memory: each proxied connection holds four of
-/// them on a single host (client and server side, one per direction).
-pub const DEFAULT_COPY_BUFFER_SIZE: usize = 16 * 1024;
-const MIN_COPY_BUFFER_SIZE: usize = 1024;
+/// Per-direction TCP copy buffer size: 16 KiB, matching one default HTTP/2 DATA frame.
+/// Larger buffers only cost memory (four buffers per proxied connection across both hosts).
+const COPY_BUFFER_SIZE: usize = 16 * 1024;
 
-pub fn copy_buffer_size(configured: Option<usize>) -> usize {
-    match configured {
-        Some(size) if size >= MIN_COPY_BUFFER_SIZE => size,
-        Some(size) => {
-            log::warn!(
-                "buffer_size {} is too small, falling back to {}",
-                size,
-                MIN_COPY_BUFFER_SIZE
-            );
-            MIN_COPY_BUFFER_SIZE
-        }
-        None => DEFAULT_COPY_BUFFER_SIZE,
-    }
-}
-
-pub async fn proxy(mut socket: TcpStream, mut stream: Stream, buffer_size: usize) {
+pub async fn relay(mut socket: TcpStream, mut stream: Stream) {
     match IdleTimeout::new(
-        copy_bidirectional_with_sizes(&mut socket, &mut stream, buffer_size),
+        copy_bidirectional_with_sizes(&mut socket, &mut stream, COPY_BUFFER_SIZE),
         DEFAULT_IDLE_TIMEOUT,
         DEFAULT_CHECK_INTERVAL,
     )

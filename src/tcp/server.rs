@@ -1,54 +1,44 @@
 use std::io;
 use std::net::SocketAddr;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 use std::time::Duration;
 
 use awak::{net::TcpStream, time::timeout};
 use bytes::Bytes;
 use h2::server::SendResponse;
-use http::{Request, Response, StatusCode};
+use http::Response;
 
-use crate::Stream;
+use crate::{config, server::Forward, Stream};
 
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Upstream selection is shared by the TCP streams of one HTTP/2 connection.
-pub(crate) struct Backend {
-    addrs: Vec<SocketAddr>,
-    buffer_size: usize,
-    next: usize,
+/// Shared server-side TCP forwarder selecting upstream targets round-robin across streams.
+#[derive(Clone)]
+pub(crate) struct Forwarder(Arc<Upstream>);
+
+struct Upstream {
+    targets: Vec<SocketAddr>,
+    next: AtomicUsize,
 }
 
-impl Backend {
-    pub(crate) fn new(addrs: Vec<SocketAddr>, buffer_size: usize) -> Self {
-        Self {
-            addrs,
-            buffer_size,
-            next: 0,
-        }
+impl Forwarder {
+    pub(crate) fn from_config(cfg: &config::Server) -> io::Result<Self> {
+        Ok(Self(Arc::new(Upstream {
+            targets: cfg.targets()?,
+            next: AtomicUsize::new(0),
+        })))
     }
+}
 
-    pub(crate) fn accept(
-        &mut self,
-        request: Request<h2::RecvStream>,
-        mut respond: SendResponse<Bytes>,
-    ) -> io::Result<()> {
-        if self.addrs.is_empty() {
-            let _ = respond.send_response(
-                Response::builder()
-                    .status(StatusCode::SERVICE_UNAVAILABLE)
-                    .body(())
-                    .unwrap(),
-                true,
-            );
-            return Ok(());
-        }
-
-        self.next = self.next.wrapping_add(1);
-        let addr = self.addrs[self.next % self.addrs.len()];
-        let buffer_size = self.buffer_size;
+impl Forward for Forwarder {
+    fn forward(&self, recv: h2::RecvStream, mut respond: SendResponse<Bytes>) -> io::Result<()> {
+        let idx = self.0.next.fetch_add(1, Ordering::Relaxed) % self.0.targets.len();
+        let addr = self.0.targets[idx];
 
         log::debug!("accept h2 stream");
-        let recv_stream = request.into_body();
         let send_stream = respond
             .send_response(Response::new(()), false)
             .map_err(io::Error::other)?;
@@ -60,12 +50,7 @@ impl Backend {
                     match stream {
                         Ok(stream) => {
                             let _ = stream.set_nodelay(true);
-                            super::proxy(
-                                stream,
-                                Stream::new(send_stream, recv_stream),
-                                buffer_size,
-                            )
-                            .await;
+                            super::relay(stream, Stream::new(send_stream, recv)).await;
                         }
                         Err(e) => {
                             log::error!("connect to {} err {:?}", addr, e);

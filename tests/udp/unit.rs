@@ -6,19 +6,6 @@ use bytes::{BufMut, Bytes, BytesMut};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 use super::{Batch, Reader};
-use crate::udp::pool_streams;
-
-#[test]
-fn pool_streams_defaults_to_four_and_requires_a_positive_bounded_count() {
-    assert_eq!(pool_streams(None).unwrap(), 4);
-    for streams in [1, 4, 8, 64] {
-        assert_eq!(pool_streams(Some(streams)).unwrap(), streams);
-    }
-    for streams in [0, 65] {
-        let err = pool_streams(Some(streams)).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-    }
-}
 
 fn check_records(chunks: Vec<Bytes>, expected: Vec<(u64, Bytes)>, error: Option<io::ErrorKind>) {
     awak::block_on(async {

@@ -11,8 +11,8 @@ use super::tunnel::LOOPBACK;
 
 pub const BUFFER: usize = 65_536;
 
-fn bind() -> io::Result<UdpSocket> {
-    let socket = UdpSocket::bind(LOOPBACK)?;
+fn bind(addr: SocketAddr) -> io::Result<UdpSocket> {
+    let socket = UdpSocket::bind(addr)?;
     SockRef::from(&socket).set_recv_buffer_size(1024 * 1024)?;
     Ok(socket)
 }
@@ -32,8 +32,13 @@ pub struct Echo {
 }
 
 impl Echo {
+    #[allow(dead_code)] // Used by UDP benchmarks.
     pub fn start(report_port: bool) -> io::Result<Self> {
-        let socket = bind()?;
+        Self::start_on(LOOPBACK.into(), report_port)
+    }
+
+    pub fn start_on(addr: SocketAddr, report_port: bool) -> io::Result<Self> {
+        let socket = bind(addr)?;
         let addr = socket.local_addr()?;
         socket.set_read_timeout(Some(Duration::from_millis(100)))?;
         socket.set_write_timeout(Some(Duration::from_millis(100)))?;
@@ -79,7 +84,7 @@ impl Drop for Echo {
 }
 
 pub fn client(addr: SocketAddr) -> io::Result<UdpSocket> {
-    let socket = bind()?;
+    let socket = bind(LOOPBACK.into())?;
     socket.connect(addr)?;
     Ok(socket)
 }

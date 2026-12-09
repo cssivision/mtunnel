@@ -385,13 +385,11 @@ fn main() -> io::Result<()> {
                 .map(|mode| {
                     Tunnel::start(
                         &certs,
-                        "127.0.0.1:1".parse().unwrap(),
+                        echo.addr,
                         Some(UdpConfig {
-                            mode: "udp",
-                            target: echo.addr,
+                            client_mode: "udp",
+                            server_mode: "udp",
                             streams: mode.streams,
-                            idle: 60,
-                            enabled_on_server: true,
                         }),
                         mode.workers,
                     )

@@ -8,18 +8,17 @@ A fixed-target TCP and optional UDP proxy over HTTP/2 + TLS.
 
 ## UDP forwarding
 
-Set `mode = "udp"` or `mode = "both"` (defaults to `"tcp"`) on the client and
-`udp_remote_addr` on the server in addition to the existing settings. Both are
-opt-in. In `"both"` mode, the UDP and TCP listeners share `local_addr`. An
-upstream list is comma-separated; a session stays on its chosen upstream socket
-until it expires.
+Set `mode = "udp"` or `mode = "both"` (defaults to `"tcp"`) on both client and
+server in addition to the existing settings. Both are opt-in and forward to
+`remote_addr` (comma-separated upstream list on the server). In `"both"` mode,
+the client's UDP and TCP listeners share `local_addr`. A UDP session stays on
+its chosen upstream socket until it expires.
 
 - `udp_streams` defaults to 4, with a supported range of `1..=64`. In `"both"`
   mode, UDP sessions share that many streams on a separate HTTP/2 connection
   from TCP. Each session still has its own upstream UDP socket. If an existing
   UDP config specifies `udp_streams = 0`, remove the setting or use a positive
   value.
-- `udp_idle_secs` defaults to 60 on each side.
 - UDP preserves datagram boundaries (0–65,507 bytes). For admitted sessions,
   the proxy waits on full queues and temporarily unwritable sockets instead
   of dropping datagrams it has read. This can delay other sessions and fill

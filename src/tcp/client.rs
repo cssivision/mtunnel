@@ -1,34 +1,43 @@
 use std::io;
+use std::net::SocketAddr;
 use std::time::Duration;
 
-use awak::net::{TcpListener, TcpStream};
+use awak::net::TcpListener;
 use awak::time::timeout;
 
-use crate::connection::Connection;
+use crate::{config, Connection};
 
-pub(crate) async fn run(
-    listener: TcpListener,
-    h2: Connection,
-    buffer_size: usize,
-) -> io::Result<()> {
-    loop {
-        let (stream, addr) = listener.accept().await?;
-        log::debug!("accept tcp from {:?}", addr);
-        let h2 = h2.clone();
-        awak::spawn(async move {
-            if let Err(e) = proxy(stream, h2, buffer_size).await {
-                log::error!("proxy error {:?}", e);
-            }
-        })
-        .detach();
-    }
+pub(crate) struct Client {
+    local_addr: SocketAddr,
 }
 
-async fn proxy(socket: TcpStream, mut h2: Connection, buffer_size: usize) -> io::Result<()> {
-    let _ = socket.set_nodelay(true);
-    log::debug!("new h2 stream");
-    let stream = timeout(Duration::from_secs(3), h2.new_stream()).await??;
-    log::debug!("proxy to {:?}", stream.stream_id());
-    super::proxy(socket, stream, buffer_size).await;
-    Ok(())
+impl Client {
+    pub(crate) fn from_config(config: &config::Client) -> Self {
+        Self {
+            local_addr: config.local_addr,
+        }
+    }
+
+    pub(crate) async fn listen(self, h2: Connection) -> io::Result<()> {
+        let listener = TcpListener::bind(self.local_addr).await?;
+        loop {
+            let (socket, addr) = listener.accept().await?;
+            let _ = socket.set_nodelay(true);
+            log::debug!("accept tcp from {:?}", addr);
+
+            let mut h2 = h2.clone();
+            awak::spawn(async move {
+                log::debug!("new h2 stream");
+                match timeout(Duration::from_secs(3), h2.new_stream()).await {
+                    Ok(Ok(stream)) => {
+                        log::debug!("proxy to {:?}", stream.stream_id());
+                        super::relay(socket, stream).await;
+                    }
+                    Ok(Err(e)) => log::error!("proxy error {:?}", e),
+                    Err(e) => log::error!("proxy error {:?}", e),
+                }
+            })
+            .detach();
+        }
+    }
 }
