@@ -1,55 +1,99 @@
-use std::fs::File;
-use std::io::{self, BufReader};
+use std::io;
+use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
-use awak::net::{TcpListener, TcpStream};
-use awak::time::timeout;
-use futures_rustls::{rustls, rustls::pki_types::ServerName};
+use futures_rustls::rustls::{self, pki_types::ServerName};
+use futures_util::future::try_join;
 
-use crate::config;
-use crate::connection::Connection;
+use crate::{config, tcp, tls, udp, Connection};
 
-fn tls_config(cfg: &config::Client) -> io::Result<rustls::ClientConfig> {
-    let mut root_cert_store = rustls::RootCertStore::empty();
-    let mut pem = BufReader::new(File::open(&cfg.ca_certificate)?);
-    for cert in rustls_pemfile::certs(&mut pem) {
-        root_cert_store.add(cert?).unwrap();
-    }
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_cert_store)
-        .with_no_client_auth();
-    Ok(config)
+#[derive(Clone)]
+struct Dialer {
+    tls_config: Arc<rustls::ClientConfig>,
+    remote_addr: SocketAddr,
+    server_name: ServerName<'static>,
 }
 
-pub async fn run(config: config::Client) -> io::Result<()> {
-    let tls_config = tls_config(&config)?;
-    let listener = TcpListener::bind(&config.local_addr).await?;
-    let remote_addr = config.remote_addr.parse().expect("invalid remote addr");
-    let domain_name = ServerName::try_from(config.domain_name.as_str())
-        .expect("invalid domain name")
-        .to_owned();
-    let h2 = Connection::new(Arc::new(tls_config), remote_addr, domain_name);
-    let buffer_size = crate::copy_buffer_size(config.buffer_size);
+impl Dialer {
+    fn connect(self) -> Connection {
+        Connection::new(self.tls_config, self.remote_addr, self.server_name)
+    }
+}
 
-    loop {
-        let (stream, addr) = listener.accept().await?;
-        log::debug!("accept tcp from {:?}", addr);
-        let h2 = h2.clone();
-        awak::spawn(async move {
-            if let Err(e) = proxy(stream, h2, buffer_size).await {
-                log::error!("proxy error {:?}", e);
-            }
+enum Listener {
+    Tcp(tcp::Client),
+    Udp(udp::Client),
+}
+
+impl Listener {
+    async fn listen(self, conn: Connection) -> io::Result<()> {
+        match self {
+            Self::Tcp(tcp) => tcp.listen(conn).await,
+            Self::Udp(udp) => udp.listen(conn).await,
+        }
+    }
+}
+
+pub struct Client {
+    dialer: Dialer,
+    listeners: Vec<Listener>,
+}
+
+impl Client {
+    pub fn new(cfg: &config::Client) -> io::Result<Self> {
+        let tls_config = Arc::new(tls::client(cfg)?);
+        let remote_addr = cfg.remote_addr.parse().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid remote_addr {:?}: {e}", cfg.remote_addr),
+            )
+        })?;
+        let server_name = ServerName::try_from(cfg.domain_name.as_str())
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid domain_name {:?}: {e}", cfg.domain_name),
+                )
+            })?
+            .to_owned();
+        let listeners = match cfg.mode {
+            config::Mode::Tcp => vec![Listener::Tcp(tcp::Client::from_config(cfg))],
+            config::Mode::Udp => vec![Listener::Udp(udp::Client::from_config(cfg)?)],
+            config::Mode::Both => vec![
+                Listener::Tcp(tcp::Client::from_config(cfg)),
+                Listener::Udp(udp::Client::from_config(cfg)?),
+            ],
+        };
+
+        Ok(Self {
+            dialer: Dialer {
+                tls_config,
+                remote_addr,
+                server_name,
+            },
+            listeners,
         })
-        .detach();
     }
-}
 
-async fn proxy(socket: TcpStream, mut h2: Connection, buffer_size: usize) -> io::Result<()> {
-    let _ = socket.set_nodelay(true);
-    log::debug!("new h2 stream");
-    let stream = timeout(Duration::from_secs(3), h2.new_stream()).await??;
-    log::debug!("proxy to {:?}", stream.stream_id());
-    crate::proxy(socket, stream, buffer_size).await;
-    Ok(())
+    pub async fn listen(self) -> io::Result<()> {
+        // Run TCP and UDP on separate HTTP/2 connections and tasks so heavy UDP traffic cannot starve TCP streams.
+        let mut tasks = self
+            .listeners
+            .into_iter()
+            .map(|listener| {
+                let dialer = self.dialer.clone();
+                awak::spawn(async move { listener.listen(dialer.connect()).await })
+            })
+            .collect::<Vec<_>>()
+            .into_iter();
+
+        match (tasks.next(), tasks.next()) {
+            (Some(first), Some(second)) => {
+                try_join(first, second).await?;
+                Ok(())
+            }
+            (Some(only), None) => only.await,
+            (None, _) => Ok(()),
+        }
+    }
 }

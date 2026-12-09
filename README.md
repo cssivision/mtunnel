@@ -4,7 +4,33 @@ https://github.com/cssivision/mtunnel/actions)
 [![crate](https://img.shields.io/crates/v/mtunnel.svg)](https://crates.io/crates/mtunnel)
 [![License](http://img.shields.io/badge/license-mit-blue.svg)](https://github.com/cssivision/mtunnel/blob/master/LICENSE)
 
-A tcp over http2 + tls proxy.
+A fixed-target TCP and optional UDP proxy over HTTP/2 + TLS.
+
+## UDP forwarding
+
+Set `mode = "udp"` or `mode = "both"` (defaults to `"tcp"`) on both client and
+server in addition to the existing settings. Both are opt-in and forward to
+`remote_addr` (comma-separated upstream list on the server). In `"both"` mode,
+the client's UDP and TCP listeners share `local_addr`. A UDP session stays on
+its chosen upstream socket until it expires.
+
+- `udp_streams` defaults to 4, with a supported range of `1..=64`. In `"both"`
+  mode, UDP sessions share that many streams on a separate HTTP/2 connection
+  from TCP. Each session still has its own upstream UDP socket. If an existing
+  UDP config specifies `udp_streams = 0`, remove the setting or use a positive
+  value.
+- UDP preserves datagram boundaries (0–65,507 bytes). For admitted sessions,
+  the proxy waits on full queues and temporarily unwritable sockets instead
+  of dropping datagrams it has read. This can delay other sessions and fill
+  kernel receive buffers, where packets can still be lost before the proxy
+  reads them. Reconnects do not replay datagrams. TCP retransmission can delay
+  all streams on the same connection.
+
+Both ends need a mtunnel build that supports pooled UDP. This is a private
+mtunnel protocol; it is not SOCKS5 UDP or CONNECT-UDP. Existing TCP-only TOML
+configurations require no changes. See [config.toml](config.toml) for examples.
+
+See [tests/README.md](tests/README.md) for tests and benchmarks.
 
 # Licenses
 
