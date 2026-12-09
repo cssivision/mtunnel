@@ -9,164 +9,177 @@ use super::{h2_error, Datagram, MAX_PAYLOAD};
 const RECORD_HEADER: usize = 10;
 const BATCH_SIZE: usize = 16 * 1024;
 const BATCH_ARENA_SIZE: usize = 64 * 1024;
-pub(super) const BATCH_PACKETS: usize = 32;
 
-struct ChunkBuf {
-    body: h2::RecvStream,
-    chunk: Bytes,
-    credit: usize,
-}
-
-impl ChunkBuf {
-    fn new(body: h2::RecvStream) -> Self {
-        Self {
-            body,
-            chunk: Bytes::new(),
-            credit: 0,
-        }
-    }
-
-    fn poll_refill(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        while self.chunk.is_empty() {
-            match ready!(self.body.poll_data(cx)) {
-                Some(chunk) => {
-                    self.chunk = chunk.map_err(h2_error)?;
-                    self.credit = self.chunk.len();
-                }
-                None => return Poll::Ready(Ok(false)),
-            }
-        }
-        Poll::Ready(Ok(true))
-    }
-
-    fn release_if_empty(&mut self) -> io::Result<()> {
-        // DATA chunks can contain several small datagrams. Return credit once
-        // per fully parsed chunk rather than locking h2 for every header/body.
-        if self.chunk.is_empty() && self.credit != 0 {
-            self.body
-                .flow_control()
-                .release_capacity(std::mem::take(&mut self.credit))
-                .map_err(h2_error)?;
-        }
-        Ok(())
-    }
-
-    fn advance(&mut self, len: usize) -> io::Result<()> {
-        self.chunk.advance(len);
-        self.release_if_empty()
-    }
-
-    fn split(&mut self, len: usize) -> io::Result<Bytes> {
-        let out = self.chunk.split_to(len);
-        self.release_if_empty()?;
-        Ok(out)
-    }
-}
-
-enum ReadState {
-    Header {
+enum DecodeState {
+    Head {
         buf: [u8; RECORD_HEADER],
         filled: usize,
     },
-    Payload {
+    Data {
         id: u64,
         buf: BytesMut,
         len: usize,
     },
 }
 
-impl Default for ReadState {
+impl Default for DecodeState {
     fn default() -> Self {
-        Self::Header {
+        Self::Head {
             buf: [0; RECORD_HEADER],
             filled: 0,
         }
     }
 }
 
-/// Framed record reader decoding `(id, payload)` UDP datagrams from an HTTP/2 body.
-pub(super) struct Reader {
-    chunks: ChunkBuf,
-    state: ReadState,
+/// Framed record codec multiplexing `(id, payload)` UDP datagrams over an HTTP/2 stream.
+pub(super) struct Framed {
+    recv: h2::RecvStream,
+    send: h2::SendStream<Bytes>,
+    chunk: Bytes,
+    write_buf: BytesMut,
+    state: DecodeState,
 }
 
-impl Reader {
-    pub(super) fn new(body: h2::RecvStream) -> Self {
+impl Framed {
+    pub(super) fn new(recv: h2::RecvStream, send: h2::SendStream<Bytes>) -> Self {
         Self {
-            chunks: ChunkBuf::new(body),
-            state: ReadState::default(),
+            recv,
+            send,
+            chunk: Bytes::new(),
+            write_buf: BytesMut::with_capacity(BATCH_ARENA_SIZE),
+            state: DecodeState::default(),
         }
     }
 
-    pub(super) fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Datagram>>> {
+    pub(super) fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Datagram>> {
         loop {
-            if !ready!(self.chunks.poll_refill(cx))? {
-                return Poll::Ready(match self.state {
-                    ReadState::Header { filled: 0, .. } => Ok(None),
-                    _ => Err(truncated()),
-                });
+            while self.chunk.is_empty() {
+                match ready!(self.recv.poll_data(cx)) {
+                    Some(chunk) => {
+                        let chunk = chunk.map_err(h2_error)?;
+                        if !chunk.is_empty() {
+                            self.recv
+                                .flow_control()
+                                .release_capacity(chunk.len())
+                                .map_err(h2_error)?;
+                            self.chunk = chunk;
+                        }
+                    }
+                    None => {
+                        return Poll::Ready(Err(match self.state {
+                            DecodeState::Head { filled: 0, .. } => {
+                                io::Error::new(io::ErrorKind::BrokenPipe, "UDP stream closed")
+                            }
+                            _ => {
+                                io::Error::new(io::ErrorKind::UnexpectedEof, "truncated UDP record")
+                            }
+                        }));
+                    }
+                }
             }
 
-            // Fast path: the entire record is contiguous in the current HTTP/2 DATA chunk.
-            if matches!(self.state, ReadState::Header { filled: 0, .. })
-                && self.chunks.chunk.len() >= RECORD_HEADER
+            // Fast path: slice directly from the HTTP/2 DATA chunk without copying.
+            if matches!(self.state, DecodeState::Head { filled: 0, .. })
+                && self.chunk.len() >= RECORD_HEADER
             {
-                let (id, len) = parse_header(&self.chunks.chunk)?;
-                if self.chunks.chunk.len() >= RECORD_HEADER + len {
-                    self.chunks.chunk.advance(RECORD_HEADER);
-                    let payload = self.chunks.split(len)?;
-                    return Poll::Ready(Ok(Some(Datagram { id, payload })));
+                let (id, len) = parse_header(&self.chunk)?;
+                if self.chunk.len() >= RECORD_HEADER + len {
+                    self.chunk.advance(RECORD_HEADER);
+                    let payload = self.chunk.split_to(len);
+                    return Poll::Ready(Ok(Datagram { id, payload }));
                 }
             }
 
             match &mut self.state {
-                ReadState::Header { buf, filled } => {
-                    let take = self.chunks.chunk.len().min(RECORD_HEADER - *filled);
-                    buf[*filled..*filled + take].copy_from_slice(&self.chunks.chunk[..take]);
-                    self.chunks.advance(take)?;
+                DecodeState::Head { buf, filled } => {
+                    let take = self.chunk.len().min(RECORD_HEADER - *filled);
+                    buf[*filled..*filled + take].copy_from_slice(&self.chunk[..take]);
+                    self.chunk.advance(take);
                     *filled += take;
 
                     if *filled == RECORD_HEADER {
                         let (id, len) = parse_header(buf)?;
-                        if self.chunks.chunk.len() >= len {
-                            let payload = self.chunks.split(len)?;
-                            self.state = ReadState::default();
-                            return Poll::Ready(Ok(Some(Datagram { id, payload })));
+                        if self.chunk.len() >= len {
+                            let payload = self.chunk.split_to(len);
+                            self.state = DecodeState::default();
+                            return Poll::Ready(Ok(Datagram { id, payload }));
                         }
 
                         let mut payload = BytesMut::with_capacity(len);
-                        payload.extend_from_slice(&self.chunks.chunk);
-                        self.chunks.advance(self.chunks.chunk.len())?;
-                        self.state = ReadState::Payload {
+                        payload.extend_from_slice(&self.chunk);
+                        self.chunk.clear();
+                        self.state = DecodeState::Data {
                             id,
                             buf: payload,
                             len,
                         };
                     }
                 }
-                ReadState::Payload { buf, len, .. } => {
-                    let take = self.chunks.chunk.len().min(*len - buf.len());
-                    buf.extend_from_slice(&self.chunks.chunk[..take]);
-                    self.chunks.advance(take)?;
+                DecodeState::Data { buf, len, .. } => {
+                    let take = self.chunk.len().min(*len - buf.len());
+                    buf.extend_from_slice(&self.chunk[..take]);
+                    self.chunk.advance(take);
 
                     if buf.len() == *len {
-                        let ReadState::Payload { id, buf, .. } = std::mem::take(&mut self.state)
+                        let DecodeState::Data { id, buf, .. } = std::mem::take(&mut self.state)
                         else {
                             unreachable!();
                         };
-                        return Poll::Ready(Ok(Some(Datagram {
+                        return Poll::Ready(Ok(Datagram {
                             id,
                             payload: buf.freeze(),
-                        })));
+                        }));
                     }
                 }
             }
         }
     }
 
-    #[cfg(test)]
-    pub(super) async fn next(&mut self) -> io::Result<Option<Datagram>> {
-        std::future::poll_fn(|cx| self.poll_next(cx)).await
+    /// Ensures the write buffer is below the coalescing threshold before encoding another record.
+    pub(super) fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.write_buf.len() >= BATCH_SIZE {
+            ready!(self.poll_flush(cx))?;
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    /// Encodes a record into the coalescing write buffer without immediately flushing to HTTP/2.
+    pub(super) fn feed(&mut self, id: u64, payload: &[u8]) {
+        encode(&mut self.write_buf, id, payload);
+    }
+
+    /// Flushes all buffered records into HTTP/2 `DATA` frames as flow-control capacity allows.
+    pub(super) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while !self.write_buf.is_empty() {
+            if self.send.capacity() < self.write_buf.len() {
+                self.send.reserve_capacity(self.write_buf.len());
+            }
+            let capacity = match self.send.capacity() {
+                0 => match ready!(self.send.poll_capacity(cx)) {
+                    Some(res) => res.map_err(h2_error)?,
+                    None => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "UDP stream closed",
+                        )));
+                    }
+                },
+                cap => cap,
+            };
+
+            if capacity > 0 {
+                let n = capacity.min(self.write_buf.len());
+                self.send
+                    .send_data(self.write_buf.split_to(n).freeze(), false)
+                    .map_err(h2_error)?;
+            }
+        }
+
+        Poll::Ready(Ok(()))
+    }
+
+    pub(super) fn send_reset(&mut self, reason: h2::Reason) {
+        self.send.send_reset(reason);
     }
 }
 
@@ -182,72 +195,15 @@ fn parse_header(buf: &[u8]) -> io::Result<(u64, usize)> {
     Ok((id, len))
 }
 
-fn truncated() -> io::Error {
-    io::Error::new(io::ErrorKind::UnexpectedEof, "truncated UDP record")
-}
-
-/// Reusable write buffer that coalesces multiple UDP records into a single HTTP/2 `DATA` flush.
-#[derive(Default)]
-pub(super) struct Batch(BytesMut);
-
-impl Batch {
-    pub(super) fn push(&mut self, id: u64, payload: &[u8]) {
-        debug_assert!(payload.len() <= MAX_PAYLOAD);
-        let needed = RECORD_HEADER + payload.len();
-        if self.0.capacity() - self.0.len() < needed {
-            self.0.reserve(BATCH_ARENA_SIZE.max(needed));
-        }
-        self.0.put_u64(id);
-        self.0.put_u16(payload.len() as u16);
-        self.0.extend_from_slice(payload);
+pub(super) fn encode(dst: &mut BytesMut, id: u64, payload: &[u8]) {
+    debug_assert!(payload.len() <= MAX_PAYLOAD);
+    let needed = RECORD_HEADER + payload.len();
+    if dst.capacity() - dst.len() < needed {
+        dst.reserve(BATCH_ARENA_SIZE.max(needed));
     }
-
-    pub(super) fn can_append(&self) -> bool {
-        self.0.len() < BATCH_SIZE
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub(super) fn take(&mut self) -> Bytes {
-        // Keep the remaining buffer capacity for the next batch; BytesMut can
-        // also reclaim the front once h2 has dropped the previous batch.
-        self.0.split().freeze()
-    }
-}
-
-pub(super) fn poll_flush(
-    batch: &mut Bytes,
-    send: &mut h2::SendStream<Bytes>,
-    cx: &mut Context<'_>,
-) -> Poll<io::Result<()>> {
-    while !batch.is_empty() {
-        if send.capacity() < batch.len() {
-            send.reserve_capacity(batch.len());
-        }
-
-        let capacity = if send.capacity() > 0 {
-            send.capacity()
-        } else {
-            match ready!(send.poll_capacity(cx)) {
-                Some(res) => res.map_err(h2_error)?,
-                None => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "UDP stream closed",
-                    )));
-                }
-            }
-        };
-
-        if capacity > 0 {
-            send.send_data(batch.split_to(capacity.min(batch.len())), false)
-                .map_err(h2_error)?;
-        }
-    }
-
-    Poll::Ready(Ok(()))
+    dst.put_u64(id);
+    dst.put_u16(payload.len() as u16);
+    dst.extend_from_slice(payload);
 }
 
 #[cfg(test)]
