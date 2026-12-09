@@ -81,14 +81,20 @@ fn udp_loopback() -> io::Result<()> {
         assert_ne!(a_port, b_port, "shared upstream UDP port with {streams:?}");
 
         // Exercise zero-length, MTU-sized, multi-chunk, and max-payload datagrams.
+        // Stop cleanly at the host's UDP datagram limit (e.g. macOS default 9216 B).
         let mut buf = vec![0; socket::BUFFER];
-        for size in [0, 1, 1400, 16_384, 32_000, 65_507] {
+        for size in [0, 1, 1400, 9_000, 16_384, 32_000, 65_507] {
             let a_payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
             let mut b_payload = a_payload.clone();
             if let Some(first) = b_payload.first_mut() {
                 *first = b'b';
             }
-            a.send(&a_payload)?;
+            if let Err(e) = a.send(&a_payload) {
+                if e.raw_os_error() == Some(libc::EMSGSIZE) {
+                    break;
+                }
+                return Err(e);
+            }
             b.send(&b_payload)?;
 
             let n = recv(&a, &mut buf)?;
