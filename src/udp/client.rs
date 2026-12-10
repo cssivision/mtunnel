@@ -1,6 +1,5 @@
-use std::collections::{hash_map::RandomState, HashMap};
-use std::future::{poll_fn, Future};
-use std::hash::BuildHasher;
+use std::collections::HashMap;
+use std::future::poll_fn;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -9,16 +8,18 @@ use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
 
 use awak::net::UdpSocket;
-use awak::time::{interval, timeout, Interval};
+use awak::time::{delay_for, interval, timeout, Interval};
 use bytes::{Bytes, BytesMut};
 use futures_channel::mpsc;
 use futures_util::stream::Stream;
 
-use super::{frame::Framed, HEADER, IDLE_TIMEOUT, MAX_PAYLOAD, POOLED, RECV_SIZE};
+use super::{Framed, HEADER, IDLE_TIMEOUT, MAX_PAYLOAD, POOLED, RECV_SIZE};
 use crate::{config, Connection};
 
 const RECV_ARENA_SIZE: usize = 64 * 1024;
 const STREAM_QUEUE: usize = 1024;
+const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(50);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Client-side UDP listener dispatching peers across spawned HTTP/2 stream relays.
 pub(crate) struct Client {
@@ -37,16 +38,14 @@ impl Client {
     pub(crate) async fn listen(self, connection: Connection) -> io::Result<()> {
         let socket = Arc::new(UdpSocket::bind(self.local_addr)?);
         let mut txs = Vec::with_capacity(self.streams);
-        let mut _tasks = Vec::with_capacity(self.streams);
 
         for _ in 0..self.streams {
             let (tx, rx) = mpsc::channel(STREAM_QUEUE);
-            let task = awak::spawn(run_stream(connection.clone(), Arc::clone(&socket), rx));
+            let relay = Relay::new(connection.clone(), Arc::clone(&socket), rx);
+            awak::spawn(relay.run()).detach();
             txs.push(tx);
-            _tasks.push(task);
         }
 
-        let hasher = RandomState::new();
         let mut buf = vec![0; RECV_SIZE];
         let mut arena = BytesMut::with_capacity(RECV_ARENA_SIZE);
 
@@ -62,7 +61,7 @@ impl Client {
             let payload = arena.split().freeze();
 
             // Deterministically shard each peer onto its dedicated stream relay; drop if that stream's backlog is full.
-            let idx = (hasher.hash_one(peer) % txs.len() as u64) as usize;
+            let idx = shard(peer, txs.len());
             if let Err(e) = txs[idx].try_send((peer, payload)) {
                 log::debug!("UDP client stream {idx} dropped packet from {peer}: {e}");
             }
@@ -71,80 +70,129 @@ impl Client {
     }
 }
 
-async fn run_stream(
+fn shard(peer: SocketAddr, streams: usize) -> usize {
+    let ip = match peer {
+        SocketAddr::V4(v4) => u32::from(*v4.ip()) as usize,
+        SocketAddr::V6(v6) => {
+            let bits = u128::from(*v6.ip());
+            (bits ^ (bits >> 64)) as usize
+        }
+    };
+    (ip ^ peer.port() as usize) % streams
+}
+
+/// Per-stream UDP relay owning one local shard and maintaining its pooled HTTP/2 stream.
+struct Relay {
     connection: Connection,
     socket: Arc<UdpSocket>,
-    mut rx: mpsc::Receiver<(SocketAddr, Bytes)>,
-) {
-    while let Some(first) = poll_fn(|cx| Pin::new(&mut rx).poll_next(cx)).await {
-        let framed = match open_stream(&connection).await {
-            Ok(framed) => framed,
-            Err(e) => {
-                log::debug!("UDP client stream open failed: {e}");
-                while rx.try_recv().is_ok() {}
-                continue;
-            }
-        };
-
-        let relay = Relay::new(Arc::clone(&socket), &mut rx, first, framed);
-        match relay.await {
-            Ok(()) => break,
-            Err(e) => log::debug!("UDP client stream ended: {e}"),
-        }
-    }
-}
-
-async fn open_stream(connection: &Connection) -> io::Result<Framed> {
-    let mut request = http::Request::new(());
-    request
-        .headers_mut()
-        .insert(HEADER, http::HeaderValue::from_static(POOLED));
-
-    let (mut send, response) =
-        timeout(Duration::from_secs(3), connection.request(request)).await??;
-    if !response.status().is_success()
-        || response
-            .headers()
-            .get(HEADER)
-            .is_none_or(|value| value != POOLED)
-    {
-        send.send_reset(h2::Reason::CANCEL);
-        return Err(io::Error::other("server did not accept UDP protocol"));
-    }
-
-    Ok(Framed::new(response.into_body(), send))
-}
-
-/// Per-stream local I/O adapter receiving sharded datagrams and sending replies back to peers.
-struct LocalEndpoint<'a> {
-    socket: Arc<UdpSocket>,
-    rx: &'a mut mpsc::Receiver<(SocketAddr, Bytes)>,
-    first: Option<(SocketAddr, Bytes)>,
+    rx: mpsc::Receiver<(SocketAddr, Bytes)>,
     pending: Option<(SocketAddr, Bytes)>,
+    sessions: SessionTable,
+    ticks: Interval,
 }
 
-impl<'a> LocalEndpoint<'a> {
+impl Relay {
     fn new(
+        connection: Connection,
         socket: Arc<UdpSocket>,
-        rx: &'a mut mpsc::Receiver<(SocketAddr, Bytes)>,
-        first: (SocketAddr, Bytes),
+        rx: mpsc::Receiver<(SocketAddr, Bytes)>,
     ) -> Self {
         Self {
+            connection,
             socket,
             rx,
-            first: Some(first),
             pending: None,
+            sessions: SessionTable::new(),
+            ticks: interval(Duration::from_secs(1)),
         }
     }
 
-    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<(SocketAddr, Bytes)>> {
-        if let Some(first) = self.first.take() {
-            return Poll::Ready(Some(first));
+    async fn run(mut self) {
+        let mut delay = INITIAL_RETRY_DELAY;
+        loop {
+            let mut framed = match self.new_framed().await {
+                Ok(framed) => {
+                    delay = INITIAL_RETRY_DELAY;
+                    framed
+                }
+                Err(e) => {
+                    log::debug!("UDP client stream open failed: {e}");
+                    delay_for(delay).await;
+                    delay = (delay * 2).min(MAX_RETRY_DELAY);
+                    continue;
+                }
+            };
+
+            self.sessions.clear();
+            let res = poll_fn(|cx| self.poll(&mut framed, cx)).await;
+            framed.send_reset(h2::Reason::CANCEL);
+
+            match res {
+                Ok(()) => break,
+                Err(e) => log::debug!("UDP client stream ended: {e}"),
+            }
         }
-        Pin::new(&mut *self.rx).poll_next(cx)
     }
 
-    fn send(&mut self, peer: SocketAddr, payload: Bytes, cx: &mut Context<'_>) -> Poll<()> {
+    async fn new_framed(&self) -> io::Result<Framed> {
+        let mut request = http::Request::new(());
+        request
+            .headers_mut()
+            .insert(HEADER, http::HeaderValue::from_static(POOLED));
+
+        let (mut send, response) =
+            timeout(Duration::from_secs(3), self.connection.request(request)).await??;
+        if !response.status().is_success()
+            || response
+                .headers()
+                .get(HEADER)
+                .is_none_or(|value| value != POOLED)
+        {
+            send.send_reset(h2::Reason::CANCEL);
+            return Err(io::Error::other("server did not accept UDP protocol"));
+        }
+
+        Ok(Framed::new(response.into_body(), send))
+    }
+
+    fn poll(&mut self, framed: &mut Framed, cx: &mut Context) -> Poll<io::Result<()>> {
+        // HTTP/2 -> Local UDP: flush any stalled reply, then forward ready frames.
+        if self.poll_flush(cx).is_ready() {
+            while let Poll::Ready(packet) = framed.poll_recv(cx)? {
+                if let Some(peer) = self.sessions.resolve(packet.id, Instant::now()) {
+                    if self.send(peer, packet.payload, cx).is_pending() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Local UDP -> HTTP/2: coalesce ready sharded datagrams, then flush tail to H2.
+        while framed.poll_ready(cx)?.is_ready() {
+            let Poll::Ready(next) = self.poll_recv(cx) else {
+                break;
+            };
+            let Some((peer, payload)) = next else {
+                let _ = framed.poll_flush(cx)?;
+                return Poll::Ready(Ok(()));
+            };
+            let id = self.sessions.route(peer, Instant::now());
+            framed.feed(id, &payload);
+        }
+        let _ = framed.poll_flush(cx)?;
+
+        while self.ticks.poll_tick(cx).is_ready() {
+            self.sessions.sweep_idle(IDLE_TIMEOUT);
+        }
+
+        Poll::Pending
+    }
+
+    fn poll_recv(&mut self, cx: &mut Context) -> Poll<Option<(SocketAddr, Bytes)>> {
+        Pin::new(&mut self.rx).poll_next(cx)
+    }
+
+    fn send(&mut self, peer: SocketAddr, payload: Bytes, cx: &mut Context) -> Poll<()> {
         debug_assert!(self.pending.is_none());
         if self.poll_send_one(peer, &payload, cx).is_pending() {
             self.pending = Some((peer, payload));
@@ -153,7 +201,7 @@ impl<'a> LocalEndpoint<'a> {
         Poll::Ready(())
     }
 
-    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+    fn poll_flush(&mut self, cx: &mut Context) -> Poll<()> {
         if let Some((peer, payload)) = &self.pending {
             ready!(self.poll_send_one(*peer, payload, cx));
             self.pending = None;
@@ -161,7 +209,7 @@ impl<'a> LocalEndpoint<'a> {
         Poll::Ready(())
     }
 
-    fn poll_send_one(&self, peer: SocketAddr, payload: &[u8], cx: &mut Context<'_>) -> Poll<()> {
+    fn poll_send_one(&self, peer: SocketAddr, payload: &[u8], cx: &mut Context) -> Poll<()> {
         if let Err(e) = ready!(self.socket.poll_send_to(cx, payload, peer)) {
             log::debug!("UDP client reply to {peer}: {e}");
         }
@@ -239,74 +287,11 @@ impl SessionTable {
             keep
         });
     }
-}
 
-/// Bidirectional relay copying datagrams between one local shard and one pooled HTTP/2 stream.
-struct Relay<'a> {
-    local: LocalEndpoint<'a>,
-    sessions: SessionTable,
-    framed: Framed,
-    ticks: Interval,
-}
-
-impl<'a> Relay<'a> {
-    fn new(
-        socket: Arc<UdpSocket>,
-        rx: &'a mut mpsc::Receiver<(SocketAddr, Bytes)>,
-        first: (SocketAddr, Bytes),
-        framed: Framed,
-    ) -> Self {
-        Self {
-            local: LocalEndpoint::new(socket, rx, first),
-            sessions: SessionTable::new(),
-            framed,
-            ticks: interval(Duration::from_secs(1)),
-        }
-    }
-}
-
-impl Drop for Relay<'_> {
-    fn drop(&mut self) {
-        self.framed.send_reset(h2::Reason::CANCEL);
-    }
-}
-
-impl Future for Relay<'_> {
-    type Output = io::Result<()>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-
-        // HTTP/2 -> Local UDP: flush any stalled reply, then forward ready frames.
-        if this.local.poll_flush(cx).is_ready() {
-            while let Poll::Ready(packet) = this.framed.poll_recv(cx)? {
-                if let Some(peer) = this.sessions.resolve(packet.id, Instant::now()) {
-                    if this.local.send(peer, packet.payload, cx).is_pending() {
-                        break;
-                    }
-                }
-            }
-        }
-
-        // Local UDP -> HTTP/2: coalesce ready sharded datagrams, then flush tail to H2.
-        while this.framed.poll_ready(cx)?.is_ready() {
-            let Poll::Ready(next) = this.local.poll_recv(cx) else {
-                break;
-            };
-            let Some((peer, payload)) = next else {
-                let _ = this.framed.poll_flush(cx)?;
-                return Poll::Ready(Ok(()));
-            };
-            let id = this.sessions.route(peer, Instant::now());
-            this.framed.feed(id, &payload);
-        }
-        let _ = this.framed.poll_flush(cx)?;
-
-        while this.ticks.poll_tick(cx).is_ready() {
-            this.sessions.sweep_idle(IDLE_TIMEOUT);
-        }
-
-        Poll::Pending
+    fn clear(&mut self) {
+        self.peers.clear();
+        self.sessions.clear();
+        self.next_id = 0;
     }
 }
 

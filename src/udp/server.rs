@@ -16,7 +16,7 @@ use bytes::Bytes;
 use h2::server::SendResponse;
 use http::{HeaderValue, Response};
 
-use super::{frame::Framed, h2_error, HEADER, IDLE_TIMEOUT, MAX_PAYLOAD, POOLED, RECV_SIZE};
+use super::{h2_error, Framed, HEADER, IDLE_TIMEOUT, MAX_PAYLOAD, POOLED, RECV_SIZE};
 use crate::{config, server::Forward};
 
 const MAX_SESSION_PENDING: usize = 64;
