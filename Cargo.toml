@@ -21,10 +21,10 @@ futures-io = "0.3"
 futures-channel = { version = "0.3", features = ["sink"] }
 tokio-util = { version = "0.7", default-features = false, features = ["compat"] }
 toml = "1"
+socket2 = { version = "0.6", features = ["all"] }
 
 [dev-dependencies]
 libc = "0.2"
-socket2 = "0.6"
 
 [[test]]
 name = "udp"

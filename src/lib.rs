@@ -30,6 +30,7 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const DELAY_MS: &[u64] = &[50, 75, 100, 250, 500, 750, 1000];
 const DEFAULT_CONN_WINDOW: u32 = 1024 * 1024 * 16; // 16mb
 const DEFAULT_STREAM_WINDOW: u32 = 1024 * 1024 * 2; // 2mb
+const DEFAULT_MAX_FRAME_SIZE: u32 = 1024 * 64; // 64kb
 
 type ClientTx = (
     Request<()>,
@@ -161,6 +162,7 @@ impl Connection {
                 h2_client::Builder::new()
                     .initial_connection_window_size(DEFAULT_CONN_WINDOW)
                     .initial_window_size(DEFAULT_STREAM_WINDOW)
+                    .max_frame_size(DEFAULT_MAX_FRAME_SIZE)
                     .handshake(tls_stream.compat())
                     .await
                     .map_err(io::Error::other)

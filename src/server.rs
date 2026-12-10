@@ -16,6 +16,7 @@ use crate::{config, tcp, tls, udp};
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
 const DEFAULT_CONN_WINDOW: u32 = 1024 * 1024 * 8; // 8mb
 const DEFAULT_STREAM_WINDOW: u32 = 1024 * 1024; // 1mb
+const DEFAULT_MAX_FRAME_SIZE: u32 = 1024 * 64; // 64kb
 const ACCEPT_TLS_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(crate) trait Forward {
@@ -79,6 +80,7 @@ impl Server {
             h2::server::Builder::new()
                 .initial_connection_window_size(DEFAULT_CONN_WINDOW)
                 .initial_window_size(DEFAULT_STREAM_WINDOW)
+                .max_frame_size(DEFAULT_MAX_FRAME_SIZE)
                 .handshake(stream.compat()),
         )
         .await

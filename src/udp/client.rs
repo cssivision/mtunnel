@@ -2,22 +2,17 @@ use std::collections::HashMap;
 use std::future::poll_fn;
 use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
 
 use awak::net::UdpSocket;
 use awak::time::{delay_for, interval, timeout, Interval};
-use bytes::{Bytes, BytesMut};
-use futures_channel::mpsc;
-use futures_util::stream::Stream;
+use bytes::Bytes;
 
 use super::{Framed, HEADER, IDLE_TIMEOUT, MAX_PAYLOAD, POOLED, RECV_SIZE};
 use crate::{config, Connection};
 
-const RECV_ARENA_SIZE: usize = 64 * 1024;
-const STREAM_QUEUE: usize = 1024;
+const SOCKET_BUF_SIZE: usize = 4 * 1024 * 1024;
 const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(50);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(1);
 
@@ -35,72 +30,64 @@ impl Client {
         })
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) async fn listen(self, connection: Connection) -> io::Result<()> {
-        let socket = Arc::new(UdpSocket::bind(self.local_addr)?);
-        let mut txs = Vec::with_capacity(self.streams);
+        let first = bind_reuse_socket(self.local_addr)?;
+        let local_addr = first.local_addr()?;
 
-        for _ in 0..self.streams {
-            let (tx, rx) = mpsc::channel(STREAM_QUEUE);
-            let relay = Relay::new(connection.clone(), Arc::clone(&socket), rx);
-            awak::spawn(relay.run()).detach();
-            txs.push(tx);
+        let mut relays = Vec::with_capacity(self.streams);
+        relays.push(Relay::new(connection.clone(), first));
+        for _ in 1..self.streams {
+            let socket = bind_reuse_socket(local_addr)?;
+            relays.push(Relay::new(connection.clone(), socket));
         }
 
-        let mut buf = vec![0; RECV_SIZE];
-        let mut arena = BytesMut::with_capacity(RECV_ARENA_SIZE);
+        let mut relays = relays.into_iter();
+        let main = relays.next().expect("udp_streams >= 1");
+        for relay in relays {
+            awak::spawn(relay.run()).detach();
+        }
+        main.run().await;
+        Ok(())
+    }
 
-        poll_fn(|cx| loop {
-            let (len, peer) = ready!(socket.poll_recv_from(cx, &mut buf))?;
-            if len > MAX_PAYLOAD {
-                continue;
-            }
-            if arena.capacity() < len {
-                arena.reserve(RECV_ARENA_SIZE.max(len));
-            }
-            arena.extend_from_slice(&buf[..len]);
-            let payload = arena.split().freeze();
-
-            // Deterministically shard each peer onto its dedicated stream relay; drop if that stream's backlog is full.
-            let idx = shard(peer, txs.len());
-            if let Err(e) = txs[idx].try_send((peer, payload)) {
-                log::debug!("UDP client stream {idx} dropped packet from {peer}: {e}");
-            }
-        })
-        .await
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) async fn listen(self, connection: Connection) -> io::Result<()> {
+        let _ = self.streams;
+        let socket = super::bind_socket(self.local_addr, SOCKET_BUF_SIZE)?;
+        Relay::new(connection, socket).run().await;
+        Ok(())
     }
 }
 
-fn shard(peer: SocketAddr, streams: usize) -> usize {
-    let ip = match peer {
-        SocketAddr::V4(v4) => u32::from(*v4.ip()) as usize,
-        SocketAddr::V6(v6) => {
-            let bits = u128::from(*v6.ip());
-            (bits ^ (bits >> 64)) as usize
-        }
-    };
-    (ip ^ peer.port() as usize) % streams
+#[cfg(target_os = "linux")]
+fn bind_reuse_socket(addr: SocketAddr) -> io::Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_reuse_port(true)?;
+    let _ = socket.set_recv_buffer_size(SOCKET_BUF_SIZE);
+    let _ = socket.set_send_buffer_size(SOCKET_BUF_SIZE);
+    socket.bind(&addr.into())?;
+    UdpSocket::from_std(socket.into())
 }
 
-/// Per-stream UDP relay owning one local shard and maintaining its pooled HTTP/2 stream.
+/// Per-stream UDP relay owning one local socket and maintaining its pooled HTTP/2 stream.
 struct Relay {
     connection: Connection,
-    socket: Arc<UdpSocket>,
-    rx: mpsc::Receiver<(SocketAddr, Bytes)>,
+    socket: UdpSocket,
+    buf: Vec<u8>,
     pending: Option<(SocketAddr, Bytes)>,
     sessions: SessionTable,
     ticks: Interval,
 }
 
 impl Relay {
-    fn new(
-        connection: Connection,
-        socket: Arc<UdpSocket>,
-        rx: mpsc::Receiver<(SocketAddr, Bytes)>,
-    ) -> Self {
+    fn new(connection: Connection, socket: UdpSocket) -> Self {
         Self {
             connection,
             socket,
-            rx,
+            buf: vec![0; RECV_SIZE],
             pending: None,
             sessions: SessionTable::new(),
             ticks: interval(Duration::from_secs(1)),
@@ -124,13 +111,10 @@ impl Relay {
             };
 
             self.sessions.clear();
-            let res = poll_fn(|cx| self.poll(&mut framed, cx)).await;
-            framed.send_reset(h2::Reason::CANCEL);
-
-            match res {
-                Ok(()) => break,
-                Err(e) => log::debug!("UDP client stream ended: {e}"),
+            if let Err(e) = poll_fn(|cx| self.poll(&mut framed, cx)).await {
+                log::debug!("UDP client stream ended: {e}");
             }
+            framed.send_reset(h2::Reason::CANCEL);
         }
     }
 
@@ -167,17 +151,19 @@ impl Relay {
             }
         }
 
-        // Local UDP -> HTTP/2: coalesce ready sharded datagrams, then flush tail to H2.
+        // Local UDP -> HTTP/2: coalesce ready datagrams, then flush tail to H2.
         while framed.poll_ready(cx)?.is_ready() {
-            let Poll::Ready(next) = self.poll_recv(cx) else {
-                break;
-            };
-            let Some((peer, payload)) = next else {
-                let _ = framed.poll_flush(cx)?;
-                return Poll::Ready(Ok(()));
-            };
-            let id = self.sessions.route(peer, Instant::now());
-            framed.feed(id, &payload);
+            match self.socket.poll_recv_from(cx, &mut self.buf) {
+                Poll::Ready(Ok((len, peer))) if len <= MAX_PAYLOAD => {
+                    let id = self.sessions.route(peer, Instant::now());
+                    framed.encode(id, &self.buf[..len]);
+                }
+                Poll::Ready(Ok(_)) => continue,
+                Poll::Ready(Err(e)) => {
+                    log::debug!("UDP client recv: {e}");
+                }
+                Poll::Pending => break,
+            }
         }
         let _ = framed.poll_flush(cx)?;
 
@@ -186,10 +172,6 @@ impl Relay {
         }
 
         Poll::Pending
-    }
-
-    fn poll_recv(&mut self, cx: &mut Context) -> Poll<Option<(SocketAddr, Bytes)>> {
-        Pin::new(&mut self.rx).poll_next(cx)
     }
 
     fn send(&mut self, peer: SocketAddr, payload: Bytes, cx: &mut Context) -> Poll<()> {

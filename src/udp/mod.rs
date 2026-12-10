@@ -1,8 +1,11 @@
 use std::io;
+use std::net::SocketAddr;
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
+use awak::net::UdpSocket;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use socket2::SockRef;
 
 mod client;
 mod server;
@@ -22,8 +25,8 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 // Wire record layout: [8-byte big-endian session id][2-byte big-endian length][payload].
 const RECORD_HEADER: usize = 10;
-const BATCH_SIZE: usize = 16 * 1024;
-const BATCH_ARENA_SIZE: usize = 64 * 1024;
+const BATCH_SIZE: usize = 64 * 1024;
+const BATCH_ARENA_SIZE: usize = 128 * 1024;
 
 /// A single UDP datagram tagged with its multiplexed session ID.
 struct Datagram {
@@ -165,8 +168,8 @@ impl Framed {
     }
 
     /// Encodes a record into the coalescing write buffer without immediately flushing to HTTP/2.
-    fn feed(&mut self, id: u64, payload: &[u8]) {
-        encode(&mut self.write_buf, id, payload);
+    fn encode(&mut self, id: u64, payload: &[u8]) {
+        encode_record(&mut self.write_buf, id, payload);
     }
 
     /// Flushes all buffered records into HTTP/2 `DATA` frames as flow-control capacity allows.
@@ -216,7 +219,7 @@ fn parse_header(buf: &[u8]) -> io::Result<(u64, usize)> {
     Ok((id, len))
 }
 
-fn encode(dst: &mut BytesMut, id: u64, payload: &[u8]) {
+fn encode_record(dst: &mut BytesMut, id: u64, payload: &[u8]) {
     debug_assert!(payload.len() <= MAX_PAYLOAD);
     let needed = RECORD_HEADER + payload.len();
     if dst.capacity() - dst.len() < needed {
@@ -225,6 +228,14 @@ fn encode(dst: &mut BytesMut, id: u64, payload: &[u8]) {
     dst.put_u64(id);
     dst.put_u16(payload.len() as u16);
     dst.extend_from_slice(payload);
+}
+
+pub(crate) fn bind_socket(addr: SocketAddr, buf_size: usize) -> io::Result<UdpSocket> {
+    let socket = std::net::UdpSocket::bind(addr)?;
+    let sock = SockRef::from(&socket);
+    let _ = sock.set_recv_buffer_size(buf_size);
+    let _ = sock.set_send_buffer_size(buf_size);
+    UdpSocket::from_std(socket)
 }
 
 pub(crate) fn h2_error(e: h2::Error) -> io::Error {

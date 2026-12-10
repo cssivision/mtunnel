@@ -1,7 +1,7 @@
 use std::collections::{hash_map::Entry, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -16,10 +16,11 @@ use bytes::Bytes;
 use h2::server::SendResponse;
 use http::{HeaderValue, Response};
 
-use super::{h2_error, Framed, HEADER, IDLE_TIMEOUT, MAX_PAYLOAD, POOLED, RECV_SIZE};
+use super::{bind_socket, h2_error, Framed, HEADER, IDLE_TIMEOUT, MAX_PAYLOAD, POOLED, RECV_SIZE};
 use crate::{config, server::Forward};
 
 const MAX_SESSION_PENDING: usize = 64;
+const SOCKET_BUF_SIZE: usize = 1024 * 1024;
 
 /// Shared server-side UDP forwarder managing pooled HTTP/2 streams and upstream sockets.
 #[derive(Clone)]
@@ -71,11 +72,11 @@ impl Upstream {
         let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.targets.len();
         let addr = self.targets[idx];
         let bind = if addr.is_ipv4() {
-            "0.0.0.0:0"
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
         } else {
-            "[::]:0"
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
         };
-        let socket = UdpSocket::bind(bind)?;
+        let socket = bind_socket(bind, SOCKET_BUF_SIZE)?;
         socket.connect(addr)?;
         Ok(socket)
     }
@@ -256,7 +257,7 @@ impl SessionTable {
 
             match session.poll_recv(&mut self.buf, cx) {
                 Poll::Ready(Ok(payload)) => {
-                    framed.feed(id, payload);
+                    framed.encode(id, payload);
                     session.touch(now);
                     self.order.push_back(id);
                     idle = 0;

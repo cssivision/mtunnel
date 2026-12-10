@@ -6,12 +6,12 @@ use awak::net::{TcpListener, TcpStream};
 use bytes::{BufMut, Bytes, BytesMut};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
-use super::{encode, Framed};
+use super::{encode_record, Framed};
 use crate::udp::Datagram;
 
 async fn send_packet(framed: &mut Framed, id: u64, payload: &[u8]) -> io::Result<()> {
     poll_fn(|cx| framed.poll_ready(cx)).await?;
-    framed.feed(id, payload);
+    framed.encode(id, payload);
     poll_fn(|cx| framed.poll_flush(cx)).await
 }
 
@@ -165,9 +165,9 @@ fn sink_and_stream_roundtrip_records() {
 fn parses_split_and_coalesced_records_with_empty_datagram() {
     let payload = Bytes::from_static(b"several chunks");
     let mut batch = BytesMut::new();
-    encode(&mut batch, 5, &payload);
-    encode(&mut batch, 6, b"");
-    encode(&mut batch, 7, b"last");
+    encode_record(&mut batch, 5, &payload);
+    encode_record(&mut batch, 6, b"");
+    encode_record(&mut batch, 7, b"last");
     check_records(
         vec![
             batch.split_to(3).freeze(),
